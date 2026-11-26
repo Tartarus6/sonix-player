@@ -2,17 +2,21 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "lvgl/lvgl.h"
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/settings/podmenu.h"
+#include "src/gui/shell/icons.h"
 #include "src/gui/shell/ios_home_anim.h"
 #include "src/gui/shell/pod_layout.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/topbar.h"
 #include "src/system/core/lang.h"
+#include "src/system/device/power.h"
 
 // ---------------------------------------------------------------------------
 // Visual constants
@@ -21,12 +25,17 @@
 // Pod home screen visually consistent with the Classic home screen tiles.
 // ---------------------------------------------------------------------------
 
-#define POD_GRID_GAP    14   /* px between grid cells and dock slots        */
-#define POD_TILE_RADIUS 12   /* Adwaita card radius, same as gridpage.c     */
-#define POD_TILE_PAD     8   /* padding inside each tile card               */
-#define POD_ICON_GAP     8   /* vertical gap between icon and label         */
-#define POD_DIVIDER_H    1   /* height of the grid/dock separator line      */
-#define POD_ART_MAX    112   /* largest app artwork, px (source is 128)     */
+#define POD_GRID_GAP        14   /* px between grid cells and dock slots        */
+#define POD_TILE_RADIUS     12   /* Adwaita card radius, same as gridpage.c     */
+#define POD_TILE_PAD         8   /* padding inside each tile card               */
+#define POD_ICON_GAP         8   /* vertical gap between icon and label         */
+#define POD_DIVIDER_H        1   /* height of the grid/dock separator line      */
+#define POD_ART_MAX        112   /* largest app artwork, px (source is 128)     */
+#define POD_TOTAL_SLOTS    (POD_GRID_SLOTS + POD_DOCK_SLOTS)
+
+#define POD_ADD_BTN_SIZE    48   /* floating "+" edit-mode button diameter      */
+#define POD_WIGGLE_TICK_MS  65   /* ~15 FPS: smooth iPod jiggle, low CPU cost   */
+#define POD_DRAG_MIN_TRAVEL  8   /* px before a press becomes a tile drag       */
 
 // ---------------------------------------------------------------------------
 // Module state
@@ -34,33 +43,444 @@
 
 lv_obj_t *pod_home_screen = NULL;
 
-// Retained so pod_home_refresh() can reach them without searching the tree.
-static lv_obj_t *grid_container  = NULL;
-static lv_obj_t *dock_container  = NULL;
-static gui_config_t *saved_cfg   = NULL;
+// Retained so pod_home_refresh() and edit mode can reach them directly.
+static lv_obj_t     *grid_container = NULL;
+static lv_obj_t     *dock_container = NULL;
+static lv_obj_t     *add_btn        = NULL;
+static gui_config_t *saved_cfg      = NULL;
+
+// Direct references to the 12 slots (0–8 grid, 9–11 dock) so the wiggle timer
+// updates icons without walking the widget tree.
+static lv_obj_t *slot_tiles[POD_TOTAL_SLOTS];
+static lv_obj_t *slot_icons[POD_TOTAL_SLOTS];
+
+// Edit (wiggle) mode state.
+static bool        edit_mode      = false;
+static lv_timer_t *wiggle_timer   = NULL;
+static int         wiggle_step    = 0;
+
+// Direct drag-to-swap state inside edit mode.
+static int        drag_slot      = -1;
+static int        hover_slot     = -1;
+static bool       drag_moved     = false;
+static bool       suppress_click = false;
+static lv_point_t drag_start     = {0, 0};
+
+// Forward declarations.
+static void edit_mode_enter(void);
+static void edit_mode_exit(void);
+static void pod_home_refresh_slots(bool keep_edit);
 
 // ---------------------------------------------------------------------------
-// Event helpers
+// Slot helpers (0–8 = grid, 9–11 = dock)
 // ---------------------------------------------------------------------------
 
-// Fired when the user taps an occupied tile. The app ID is stored as the
-// event's integer user data via lv_event_get_user_data(), cast to intptr_t.
-static void tile_tap_cb(lv_event_t *e) {
-	if (player_sheet_drag_active() || switcher_back_drag_active()) {
-		return; // swipe, not a tap
+static pod_app_t slot_get(int s) {
+	if (s < 0 || s >= POD_TOTAL_SLOTS) {
+		return POD_APP_NONE;
+	}
+	if (s < POD_GRID_SLOTS) {
+		return pod_layout_grid_at(s);
+	}
+	return pod_layout_dock_at(s - POD_GRID_SLOTS);
+}
+
+static void slot_put(int s, pod_app_t app) {
+	if (s < 0 || s >= POD_TOTAL_SLOTS) {
+		return;
+	}
+	if (s < POD_GRID_SLOTS) {
+		pod_layout_grid_set(app, s);
+	} else {
+		pod_layout_dock_set(app, s - POD_GRID_SLOTS);
+	}
+}
+
+// Maps a screen point to a slot index (0–8 grid, 9–11 dock) or -1. Uses the
+// container bounds rather than individual tiles so dragging across inter-tile
+// gaps stays continuous and unaffected by translate_x/y on the dragged tile.
+static int slot_at_point(lv_point_t pt) {
+	if (grid_container) {
+		lv_area_t a;
+		lv_obj_get_coords(grid_container, &a);
+		if (pt.x >= a.x1 && pt.x <= a.x2 && pt.y >= a.y1 && pt.y <= a.y2) {
+			int w = lv_area_get_width(&a);
+			int h = lv_area_get_height(&a);
+			int col = ((pt.x - a.x1) * 3) / (w > 0 ? w : 1);
+			int row = ((pt.y - a.y1) * 3) / (h > 0 ? h : 1);
+			if (col < 0) col = 0;
+			if (col > 2) col = 2;
+			if (row < 0) row = 0;
+			if (row > 2) row = 2;
+			return row * 3 + col;
+		}
+	}
+	if (dock_container) {
+		lv_area_t a;
+		lv_obj_get_coords(dock_container, &a);
+		if (pt.x >= a.x1 && pt.x <= a.x2 && pt.y >= a.y1 && pt.y <= a.y2) {
+			int w = lv_area_get_width(&a);
+			int col = ((pt.x - a.x1) * 3) / (w > 0 ? w : 1);
+			if (col < 0) col = 0;
+			if (col > 2) col = 2;
+			return POD_GRID_SLOTS + col;
+		}
+	}
+	return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight iPod Touch wiggle animation & edit mode
+//
+// Only the icon image is rotated via lv_image_set_rotation() (never the whole
+// tile container), so LVGL allocates zero offscreen snapshot layers and does
+// not redraw text labels. Anti-aliasing is temporarily disabled on the icons
+// during wiggle mode (~15 FPS) and restored to crisp anti-aliased rendering
+// the moment edit mode ends.
+// ---------------------------------------------------------------------------
+
+// Tenths of a degree (±2.4°): 6 steps × 65 ms = 390 ms full rock cycle.
+static const int16_t WIGGLE_ANGLES[6] = { -24, -12, 12, 24, 12, -12 };
+
+static void apply_slot_border(int s, bool hover) {
+	if (s < 0 || s >= POD_TOTAL_SLOTS || !slot_tiles[s]) {
+		return;
+	}
+	lv_obj_t *tile = slot_tiles[s];
+	if (hover) {
+		lv_obj_set_style_border_width(tile, 2, 0);
+		lv_obj_set_style_border_color(tile, theme()->accent, 0);
+		lv_obj_set_style_border_opa(tile, LV_OPA_COVER, 0);
+	} else if (edit_mode && slot_icons[s] == NULL) {
+		// Subtle drop-target outline on empty slots while arranging icons.
+		lv_obj_set_style_border_width(tile, 1, 0);
+		lv_obj_set_style_border_color(tile, theme()->text_secondary, 0);
+		lv_obj_set_style_border_opa(tile, LV_OPA_20, 0);
+	} else {
+		lv_obj_set_style_border_width(tile, 0, 0);
+	}
+}
+
+static void set_hover_slot(int s) {
+	if (s == hover_slot) {
+		return;
+	}
+	int prev = hover_slot;
+	hover_slot = s;
+	if (prev >= 0) {
+		apply_slot_border(prev, false);
+	}
+	if (hover_slot >= 0) {
+		apply_slot_border(hover_slot, true);
+	}
+}
+
+static void wiggle_apply_frame(void) {
+	for (int i = 0; i < POD_TOTAL_SLOTS; i++) {
+		lv_obj_t *icon = slot_icons[i];
+		if (!icon) {
+			continue;
+		}
+		if (i == drag_slot && drag_moved) {
+			lv_image_set_rotation(icon, 0);
+			continue;
+		}
+		int phase = (wiggle_step + (i % 3) * 2) % 6;
+		int16_t angle = WIGGLE_ANGLES[phase];
+		if (i & 1) {
+			angle = (int16_t)(-angle);
+		}
+		lv_image_set_rotation(icon, angle);
+	}
+}
+
+static void wiggle_tick_cb(lv_timer_t *timer) {
+	(void)timer;
+	if (!edit_mode || !pod_home_screen || !power_screen_is_on() ||
+	    lv_obj_is_hidden(pod_home_screen) ||
+	    lv_screen_active() != lv_obj_get_parent(pod_home_screen)) {
+		edit_mode_exit();
+		return;
+	}
+	wiggle_step = (wiggle_step + 1) % 6;
+	wiggle_apply_frame();
+}
+
+static void drag_visual_reset(void) {
+	if (drag_slot >= 0 && drag_slot < POD_TOTAL_SLOTS && slot_tiles[drag_slot]) {
+		lv_obj_t *tile = slot_tiles[drag_slot];
+		lv_obj_set_style_translate_x(tile, 0, 0);
+		lv_obj_set_style_translate_y(tile, 0, 0);
+		lv_obj_remove_local_style_prop(tile, LV_STYLE_OPA, 0);
+	}
+	set_hover_slot(-1);
+	if (grid_container) {
+		lv_obj_set_overflow_visible(grid_container, false);
+	}
+	if (dock_container) {
+		lv_obj_set_overflow_visible(dock_container, false);
+		lv_obj_move_foreground(dock_container);
+	}
+	if (add_btn) {
+		lv_obj_move_foreground(add_btn);
+	}
+	drag_slot  = -1;
+	drag_moved = false;
+}
+
+static void edit_apply_widgets(bool active) {
+	for (int i = 0; i < POD_TOTAL_SLOTS; i++) {
+		if (slot_tiles[i]) {
+			// In edit mode stop bubbling presses to grid/dock containers so
+			// dragging an icon does not trigger the player-sheet swipe.
+			lv_obj_set_event_bubble(slot_tiles[i], !active);
+			apply_slot_border(i, false);
+		}
+		if (slot_icons[i]) {
+			lv_image_set_antialias(slot_icons[i], !active);
+			if (!active) {
+				lv_image_set_rotation(slot_icons[i], 0);
+			}
+		}
+	}
+	if (add_btn) {
+		lv_obj_set_hidden(add_btn, !active);
+		if (active) {
+			lv_obj_move_foreground(add_btn);
+		}
+	}
+}
+
+static void edit_mode_enter(void) {
+	if (edit_mode) {
+		return;
+	}
+	edit_mode   = true;
+	wiggle_step = 0;
+	edit_apply_widgets(true);
+	wiggle_apply_frame();
+
+	if (!wiggle_timer) {
+		wiggle_timer = lv_timer_create(wiggle_tick_cb, POD_WIGGLE_TICK_MS, NULL);
+	} else {
+		lv_timer_reset(wiggle_timer);
+		lv_timer_resume(wiggle_timer);
+	}
+}
+
+static void edit_mode_exit(void) {
+	if (!edit_mode && drag_slot < 0) {
+		return;
+	}
+	drag_visual_reset();
+	edit_mode      = false;
+	suppress_click = false;
+	if (wiggle_timer) {
+		lv_timer_pause(wiggle_timer);
+	}
+	edit_apply_widgets(false);
+}
+
+static void edit_refresh_async(void *unused) {
+	(void)unused;
+	pod_home_refresh_slots(edit_mode);
+}
+
+static void refresh_add_btn_theme(void) {
+	if (!add_btn) {
+		return;
+	}
+	lv_obj_set_style_bg_color(add_btn, theme()->accent, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Event handlers
+// ---------------------------------------------------------------------------
+
+static void add_btn_cb(lv_event_t *e) {
+	(void)e;
+	edit_mode_exit();
+	if (podmenu_screen) {
+		switch_screen(podmenu_screen);
+	}
+}
+
+static void bg_tap_cb(lv_event_t *e) {
+	if (lv_event_get_target(e) != lv_event_get_current_target(e)) {
+		return;
+	}
+	if (edit_mode && drag_slot < 0) {
+		edit_mode_exit();
+	}
+}
+
+static void parent_unload_cb(lv_event_t *e) {
+	(void)e;
+	edit_mode_exit();
+}
+
+static void drag_begin(int slot, lv_point_t pt) {
+	if (slot < 0 || slot >= POD_TOTAL_SLOTS || !slot_icons[slot]) {
+		return;
+	}
+	drag_slot  = slot;
+	drag_start = pt;
+	drag_moved = false;
+	set_hover_slot(slot);
+}
+
+static void swap_slots(int from, int to) {
+	if (from < 0 || from >= POD_TOTAL_SLOTS ||
+	    to   < 0 || to   >= POD_TOTAL_SLOTS || from == to) {
+		return;
+	}
+	pod_app_t moving    = slot_get(from);
+	pod_app_t displaced = slot_get(to);
+	if (moving == POD_APP_NONE) {
+		return;
+	}
+	// Clear source first so neither app ever occupies two slots at once.
+	slot_put(from, POD_APP_NONE);
+	slot_put(to, moving);
+	if (displaced != POD_APP_NONE) {
+		slot_put(from, displaced);
+	}
+	pod_layout_save();
+}
+
+static void tile_event_cb(lv_event_t *e) {
+	lv_event_code_t code = lv_event_get_code(e);
+	int slot = (int)(intptr_t)lv_event_get_user_data(e);
+	if (slot < 0 || slot >= POD_TOTAL_SLOTS) {
+		return;
+	}
+	pod_app_t app = slot_get(slot);
+
+	lv_indev_t *indev = lv_indev_active();
+	lv_point_t  pt    = {0, 0};
+	if (indev) {
+		lv_indev_get_point(indev, &pt);
 	}
 
-	pod_app_t app = (pod_app_t)(intptr_t)lv_event_get_user_data(e);
-
-	void (*action)(void) = pod_app_action(app);
-	if (action) {
-		action();
+	if (code == LV_EVENT_PRESSED) {
+		suppress_click = false;
+		if (edit_mode && app != POD_APP_NONE) {
+			drag_begin(slot, pt);
+		}
 		return;
 	}
 
-	lv_obj_t **target = pod_app_target(app);
-	if (target && *target) {
-		switch_screen(*target);
+	if (code == LV_EVENT_LONG_PRESSED) {
+		if (player_sheet_drag_active() || switcher_back_drag_active()) {
+			return;
+		}
+		suppress_click = true;
+		if (!edit_mode) {
+			// Cancel any in-flight swipe tracking on the parent container
+			// before disabling event bubbling on the tiles.
+			lv_obj_t *parent = lv_obj_get_parent(lv_event_get_current_target(e));
+			if (parent) {
+				lv_obj_send_event(parent, LV_EVENT_PRESS_LOST, NULL);
+			}
+			edit_mode_enter();
+		}
+		if (app != POD_APP_NONE && drag_slot < 0) {
+			drag_begin(slot, pt);
+		}
+		return;
+	}
+
+	if (code == LV_EVENT_PRESSING) {
+		if (drag_slot != slot) {
+			return;
+		}
+		int dx = pt.x - drag_start.x;
+		int dy = pt.y - drag_start.y;
+		if (!drag_moved &&
+		    (LV_ABS(dx) > POD_DRAG_MIN_TRAVEL || LV_ABS(dy) > POD_DRAG_MIN_TRAVEL)) {
+			drag_moved = true;
+			suppress_click = true;
+			lv_obj_t *tile = slot_tiles[slot];
+			if (tile) {
+				lv_obj_set_style_opa(tile, LV_OPA_80, 0);
+			}
+			if (slot_icons[slot]) {
+				lv_image_set_rotation(slot_icons[slot], 0);
+			}
+			// Allow the dragged tile to cross smoothly between grid and dock.
+			if (grid_container) {
+				lv_obj_set_overflow_visible(grid_container, true);
+			}
+			if (dock_container) {
+				lv_obj_set_overflow_visible(dock_container, true);
+			}
+			lv_obj_t *src_cont = (slot < POD_GRID_SLOTS) ? grid_container : dock_container;
+			if (src_cont) {
+				lv_obj_move_foreground(src_cont);
+			}
+			if (add_btn) {
+				lv_obj_move_foreground(add_btn);
+			}
+		}
+		if (drag_moved) {
+			lv_obj_t *tile = slot_tiles[slot];
+			if (tile) {
+				lv_obj_set_style_translate_x(tile, dx, 0);
+				lv_obj_set_style_translate_y(tile, dy, 0);
+			}
+			set_hover_slot(slot_at_point(pt));
+		}
+		return;
+	}
+
+	if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+		if (drag_slot != slot) {
+			return;
+		}
+		int  from  = drag_slot;
+		bool moved = drag_moved;
+		int  to    = (code == LV_EVENT_RELEASED && moved) ? slot_at_point(pt) : -1;
+
+		drag_visual_reset();
+
+		if (moved && to >= 0 && to != from) {
+			swap_slots(from, to);
+			// Defer tile rebuild until this event unwinds.
+			lv_async_call(edit_refresh_async, NULL);
+		}
+		return;
+	}
+
+	if (code == LV_EVENT_CLICKED) {
+		if (suppress_click) {
+			suppress_click = false;
+			return;
+		}
+		if (edit_mode) {
+			// Tapping an empty slot exits edit mode; tapping an occupied icon
+			// does not launch it while icons are wiggling.
+			if (app == POD_APP_NONE) {
+				edit_mode_exit();
+			}
+			return;
+		}
+		if (app == POD_APP_NONE) {
+			return;
+		}
+		if (player_sheet_drag_active() || switcher_back_drag_active()) {
+			return; // swipe, not a tap
+		}
+
+		void (*action)(void) = pod_app_action(app);
+		if (action) {
+			action();
+			return;
+		}
+
+		lv_obj_t **target = pod_app_target(app);
+		if (target && *target) {
+			switch_screen(*target);
+		}
 	}
 }
 
@@ -70,25 +490,38 @@ static void tile_tap_cb(lv_event_t *e) {
 
 // Builds one tile card inside `parent` at the given fixed size.  When `app`
 // is POD_APP_NONE the slot is a transparent placeholder.
-static void build_tile(lv_obj_t *parent, pod_app_t app, int tile_w, int tile_h) {
+static void build_tile(lv_obj_t *parent, int slot, pod_app_t app, int tile_w, int tile_h) {
 	lv_obj_t *tile = lv_btn_create(parent);
 	lv_obj_set_size(tile, tile_w, tile_h);
 	lv_obj_set_style_shadow_width(tile, 0, 0);
 	lv_obj_set_style_pad_all(tile, POD_TILE_PAD, 0);
 	lv_obj_set_style_radius(tile, POD_TILE_RADIUS, 0);
 	lv_obj_set_scrollable(tile, false);
+	lv_obj_set_overflow_visible(tile, true);
 
-	// Presses bubble up so a swipe that starts on a tile still reaches the
-	// grid container (and from there the player-sheet drag handler).
-	lv_obj_set_event_bubble(tile, true);
+	// Presses bubble up in normal mode so a swipe starting on a tile still
+	// reaches the grid container (and from there the player-sheet drag handler).
+	lv_obj_set_event_bubble(tile, !edit_mode);
 
 	lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
 	                       LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_pad_gap(tile, POD_ICON_GAP, 0);
 
+	slot_tiles[slot] = tile;
+	slot_icons[slot] = NULL;
+
+	// Unified interaction handler for taps, long-press edit mode, and drag-swap.
+	void *slot_ud = (void *)(intptr_t)slot;
+	lv_obj_add_event_cb(tile, tile_event_cb, LV_EVENT_PRESSED,      slot_ud);
+	lv_obj_add_event_cb(tile, tile_event_cb, LV_EVENT_LONG_PRESSED, slot_ud);
+	lv_obj_add_event_cb(tile, tile_event_cb, LV_EVENT_PRESSING,     slot_ud);
+	lv_obj_add_event_cb(tile, tile_event_cb, LV_EVENT_RELEASED,     slot_ud);
+	lv_obj_add_event_cb(tile, tile_event_cb, LV_EVENT_PRESS_LOST,   slot_ud);
+	lv_obj_add_event_cb(tile, tile_event_cb, LV_EVENT_CLICKED,      slot_ud);
+
 	if (app == POD_APP_NONE) {
-		// Empty slot: fully transparent card, no interaction.
+		// Empty slot: fully transparent card in normal mode.
 		lv_obj_set_style_bg_opa(tile, LV_OPA_TRANSP, 0);
 		lv_obj_set_style_border_width(tile, 0, 0);
 
@@ -125,13 +558,23 @@ static void build_tile(lv_obj_t *parent, pod_app_t app, int tile_w, int tile_h) 
 
 	// The icon_menu_* pictures are full-colour artwork (the same ones the
 	// Classic menu shows), so they are drawn as they are: no recolour.
-	// CONTAIN scales the 128 px picture into the box without distortion.
+	// Explicit scale + LV_IMAGE_ALIGN_CENTER matches CONTAIN visually while
+	// allowing lv_image_set_rotation() (which LV_IMAGE_ALIGN_CONTAIN disables).
+	const lv_image_dsc_t *src = pod_app_icon(app);
 	lv_obj_t *icon_obj = lv_image_create(tile);
-	lv_image_set_src(icon_obj, pod_app_icon(app));
+	lv_image_set_src(icon_obj, src);
 	lv_obj_set_size(icon_obj, art, art);
-	lv_image_set_inner_align(icon_obj, LV_IMAGE_ALIGN_CONTAIN);
+	lv_image_set_inner_align(icon_obj, LV_IMAGE_ALIGN_CENTER);
+	if (src && src->header.w > 0 && src->header.h > 0) {
+		int max_dim = src->header.w > src->header.h ? (int)src->header.w : (int)src->header.h;
+		uint32_t scale = ((uint32_t)art * LV_SCALE_NONE) / (uint32_t)max_dim;
+		lv_image_set_scale(icon_obj, scale);
+		lv_image_set_pivot(icon_obj, (int32_t)(src->header.w / 2), (int32_t)(src->header.h / 2));
+	}
+	lv_obj_set_overflow_visible(icon_obj, true);
 	lv_obj_set_clickable(icon_obj, false);
 	lv_obj_set_event_bubble(icon_obj, true);
+	slot_icons[slot] = icon_obj;
 
 	lv_obj_t *lbl = lv_label_create(tile);
 	lv_label_set_text(lbl, tr(pod_app_label(app)));
@@ -143,12 +586,6 @@ static void build_tile(lv_obj_t *parent, pod_app_t app, int tile_w, int tile_h) 
 	// pushing the artwork out of the tile.
 	lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
 	lv_obj_set_size(lbl, inner_w, label_h);
-
-	// Tap handler.  Store the app ID as a pointer-sized integer so no heap
-	// allocation is needed and the pointer stays valid for the life of the
-	// screen.
-	lv_obj_add_event_cb(tile, tile_tap_cb, LV_EVENT_CLICKED,
-	                    (void *)(intptr_t)app);
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +594,7 @@ static void build_tile(lv_obj_t *parent, pod_app_t app, int tile_w, int tile_h) 
 
 // Computes tile dimensions from the available area and builds an
 // N-slot flex container.  Returns the flex container.
-static lv_obj_t *build_flex_row(lv_obj_t *parent, int area_w, int area_h,
+static lv_obj_t *build_flex_row(lv_obj_t *parent, int slot_base, int area_w, int area_h,
                                  int columns, int rows) {
 	lv_obj_t *cont = lv_obj_create(parent);
 	lv_obj_set_size(cont, area_w, area_h);
@@ -179,7 +616,7 @@ static lv_obj_t *build_flex_row(lv_obj_t *parent, int area_w, int area_h,
 
 	int total = columns * rows;
 	for (int i = 0; i < total; i++) {
-		build_tile(cont, POD_APP_NONE, tile_w, tile_h);
+		build_tile(cont, slot_base + i, POD_APP_NONE, tile_w, tile_h);
 	}
 
 	return cont;
@@ -200,6 +637,8 @@ void pod_home_create(lv_obj_t *parent, gui_config_t *cfg) {
 	lv_obj_set_size(pod_home_screen, (int)cfg->screen_width, (int)cfg->screen_height);
 	lv_obj_set_pos(pod_home_screen, 0, 0);
 	lv_obj_set_scrollable(pod_home_screen, false);
+	lv_obj_set_clickable(pod_home_screen, true);
+	lv_obj_add_event_cb(pod_home_screen, bg_tap_cb, LV_EVENT_CLICKED, NULL);
 
 	int top     = cfg->top_bar_height;
 	int pad     = cfg->padding;
@@ -209,28 +648,14 @@ void pod_home_create(lv_obj_t *parent, gui_config_t *cfg) {
 	// Total vertical space below the status bar.
 	int total_h = scr_h - top;
 
-	// Split the vertical space: grid takes the larger share; dock gets just
-	// enough for one row of equal tiles.  With the standard padding and gap the
-	// dock tiles end up the same height as the grid tiles, since grid uses a
-	// 3×3 layout and the dock uses 1×1.
-	//
-	// Layout (from the status bar downwards):
-	//   [pad] [grid_h] [pad/2] [divider] [pad/2] [dock_h] [pad]
-	//
-	// dock_h: one tile row.  For a 3×3 grid the natural tile size is
-	//   tile_h = (total_h - 2*pad - divider - pad - 3*gap) / (3+1)
-	// which simplifies to equal grid tiles and dock tiles when cols==rows==3.
-	//
-	// In practice we let LVGL size the containers and just reserve a fixed
-	// amount for the dock area so it always stays proportional.
-
 	int dock_area_h = (total_h - 2 * pad - POD_DIVIDER_H - 2 * (pad / 2)) / 4;
 	int grid_area_h = total_h - 2 * pad - POD_DIVIDER_H - (pad / 2) * 2 - dock_area_h;
 	int area_w      = scr_w - 2 * pad;
 
 	// ---- 3×3 grid container ----
-	grid_container = build_flex_row(pod_home_screen, area_w, grid_area_h, 3, 3);
+	grid_container = build_flex_row(pod_home_screen, 0, area_w, grid_area_h, 3, 3);
 	lv_obj_align(grid_container, LV_ALIGN_TOP_LEFT, pad, top + pad);
+	lv_obj_add_event_cb(grid_container, bg_tap_cb, LV_EVENT_CLICKED, NULL);
 
 	// ---- divider ----
 	lv_obj_t *divider = lv_obj_create(pod_home_screen);
@@ -245,11 +670,12 @@ void pod_home_create(lv_obj_t *parent, gui_config_t *cfg) {
 	lv_obj_set_scrollable(divider, false);
 
 	// ---- dock container (3 slots in a single row) ----
-	dock_container = build_flex_row(pod_home_screen, area_w, dock_area_h, 3, 1);
+	dock_container = build_flex_row(pod_home_screen, POD_GRID_SLOTS, area_w, dock_area_h, 3, 1);
 	// The divider spans the full screen width from x = 0, so shift the dock by
 	// `pad` to give it the same side margins as the grid.
 	lv_obj_align_to(dock_container, divider, LV_ALIGN_OUT_BOTTOM_LEFT, pad,
 	                pad / 2);
+	lv_obj_add_event_cb(dock_container, bg_tap_cb, LV_EVENT_CLICKED, NULL);
 
 	// iOS dock: a rounded shelf behind the three slots instead of a line.
 	// The divider stays in the tree only to anchor the dock's position. The
@@ -263,6 +689,34 @@ void pod_home_create(lv_obj_t *parent, gui_config_t *cfg) {
 	lv_obj_set_style_pad_all(dock_container, 0, 0);
 	lv_obj_set_style_border_width(dock_container, 0, 0);
 	lv_obj_set_style_shadow_width(dock_container, 0, 0);
+
+	// ---- Floating "+" button (edit mode only) ----
+	// Sits in the top-right corner below the status bar and opens podmenu so
+	// the user can pick which apps appear on the Pod home screen.
+	add_btn = lv_btn_create(pod_home_screen);
+	lv_obj_set_size(add_btn, POD_ADD_BTN_SIZE, POD_ADD_BTN_SIZE);
+	lv_obj_set_style_radius(add_btn, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_border_width(add_btn, 0, 0);
+	lv_obj_set_style_shadow_width(add_btn, 0, 0);
+	lv_obj_set_style_pad_all(add_btn, 0, 0);
+	lv_obj_set_style_bg_opa(add_btn, LV_OPA_COVER, 0);
+	lv_obj_set_style_opa(add_btn, LV_OPA_70, LV_STATE_PRESSED);
+	lv_obj_set_ext_click_area(add_btn, 6);
+	lv_obj_align(add_btn, LV_ALIGN_TOP_RIGHT, -pad, top + 8);
+	lv_obj_set_hidden(add_btn, true);
+
+	lv_obj_t *plus_icon = lv_image_create(add_btn);
+	lv_image_set_src(plus_icon, &icon_plus);
+	lv_obj_set_style_image_recolor(plus_icon, lv_color_white(), 0);
+	lv_obj_set_style_image_recolor_opa(plus_icon, LV_OPA_COVER, 0);
+	lv_obj_center(plus_icon);
+
+	lv_obj_add_event_cb(add_btn, add_btn_cb, LV_EVENT_CLICKED, NULL);
+	refresh_add_btn_theme();
+	theme_register_refresh(refresh_add_btn_theme);
+
+	// Stop wiggling if the user navigates away from the home screen.
+	lv_obj_add_event_cb(parent, parent_unload_cb, LV_EVENT_SCREEN_UNLOAD_START, NULL);
 
 	// The player sheet can be pulled in from the grid and the dock, just as it
 	// can from every tiled page.
@@ -351,6 +805,7 @@ void pod_home_play_enter(void) {
 	    lv_screen_active() != lv_obj_get_parent(pod_home_screen)) {
 		return;
 	}
+	edit_mode_exit();
 	if (!enter_timer) {
 		enter_timer = lv_timer_create(enter_tick_cb, 16, NULL);
 	}
@@ -368,6 +823,9 @@ void pod_home_apply_theme(void) {
 		return;
 	}
 	bool pod = home_theme_get() == HOME_THEME_POD;
+	if (!pod) {
+		edit_mode_exit();
+	}
 	lv_obj_set_hidden(pod_home_screen, !pod);
 	if (pod) {
 		lv_obj_move_foreground(pod_home_screen);
@@ -378,11 +836,10 @@ void pod_home_apply_theme(void) {
 // pod_home_refresh
 // ---------------------------------------------------------------------------
 
-// Repaints one container (grid or dock) from an array of app IDs.  Iterates
-// the existing tile children in order and either recreates them in place or
-// updates the icon/label.  Recreating is simpler and safe because LVGL
-// garbage-collects deleted child objects immediately.
-static void refresh_container(lv_obj_t *cont, const pod_app_t *apps, int count,
+// Repaints one container (grid or dock) from an array of app IDs.  Recreating
+// is simpler and safe because LVGL garbage-collects deleted child objects
+// immediately.
+static void refresh_container(lv_obj_t *cont, int slot_base, const pod_app_t *apps, int count,
                                int columns, int rows) {
 	if (!cont || !saved_cfg) {
 		return;
@@ -399,13 +856,17 @@ static void refresh_container(lv_obj_t *cont, const pod_app_t *apps, int count,
 	lv_obj_clean(cont);
 
 	for (int i = 0; i < count; i++) {
-		build_tile(cont, apps[i], tile_w, tile_h);
+		build_tile(cont, slot_base + i, apps[i], tile_w, tile_h);
 	}
 }
 
-void pod_home_refresh(void) {
+static void pod_home_refresh_slots(bool keep_edit) {
 	if (!pod_home_screen) {
 		return;
+	}
+
+	if (!keep_edit) {
+		edit_mode_exit();
 	}
 
 	// Collect the current grid state.
@@ -420,6 +881,15 @@ void pod_home_refresh(void) {
 		dock_apps[i] = pod_layout_dock_at(i);
 	}
 
-	refresh_container(grid_container, grid_apps, POD_GRID_SLOTS, 3, 3);
-	refresh_container(dock_container, dock_apps, POD_DOCK_SLOTS, 3, 1);
+	refresh_container(grid_container, 0, grid_apps, POD_GRID_SLOTS, 3, 3);
+	refresh_container(dock_container, POD_GRID_SLOTS, dock_apps, POD_DOCK_SLOTS, 3, 1);
+
+	if (keep_edit && edit_mode) {
+		edit_apply_widgets(true);
+		wiggle_apply_frame();
+	}
+}
+
+void pod_home_refresh(void) {
+	pod_home_refresh_slots(false);
 }
