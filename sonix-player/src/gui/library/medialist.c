@@ -3020,7 +3020,7 @@ static void sort_picked(void *user) {
 		}
 		return;
 	}
-	sort_choice_t choice = (sort_choice_t)(intptr_t)user;
+	choice = (sort_choice_t)(intptr_t)user;
 	sort_set_added(p->kind, choice == SORT_ADDED_NEW || choice == SORT_ADDED_OLD);
 	sort_set_year(p->kind, choice == SORT_YEAR_UP || choice == SORT_YEAR_DOWN);
 	sort_set_desc(p->kind, choice == SORT_NAME_ZA || choice == SORT_ADDED_NEW || choice == SORT_YEAR_DOWN);
