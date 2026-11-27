@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "airplay_hap.h"
 #include "src/system/core/json.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
@@ -33,6 +34,7 @@
 #define CAST_PING_INTERVAL_MS 5000
 #define CAST_STATUS_INTERVAL_MS 4000
 #define DLNA_POLL_INTERVAL_MS 1500
+#define AIRPLAY_POLL_INTERVAL_MS 1500
 #define SCAN_DURATION_MS 2600
 
 // ---------------------------------------------------------------------------
@@ -326,6 +328,8 @@ static bool cmd_seek;
 static double cmd_seek_pos;
 static bool cmd_volume;
 static int cmd_volume_val;
+static bool cmd_pin_ready;
+static char cmd_pin[32];
 
 static void wake_session(void) {
 	if (wake_pipe[1] >= 0) {
@@ -690,7 +694,7 @@ static void devices_add(const tvcast_device_t *dev) {
 	pthread_mutex_unlock(&state_lock);
 }
 
-// --- mDNS decoder for _googlecast._tcp.local ---
+// --- mDNS decoder for _googlecast._tcp.local and _airplay._tcp.local ---
 
 static int dns_read_name(const uint8_t *pkt, size_t len, size_t off, char *out, size_t out_size) {
 	size_t cur = off;
@@ -740,6 +744,7 @@ static int dns_read_name(const uint8_t *pkt, size_t len, size_t off, char *out, 
 }
 
 typedef struct {
+	tvcast_proto_t proto;
 	char instance[160];
 	char host[160];
 	char name[TVCAST_NAME_MAX];
@@ -747,9 +752,11 @@ typedef struct {
 	char id[96];
 	char ip[40];
 	uint16_t port;
+	uint32_t ap_flags;
+	bool ap_needs_hap;
 } mdns_cast_t;
 
-#define MDNS_MAX_PENDING 24
+#define MDNS_MAX_PENDING 32
 typedef struct {
 	mdns_cast_t items[MDNS_MAX_PENDING];
 	int count;
@@ -758,9 +765,9 @@ typedef struct {
 	int host_count;
 } mdns_bag_t;
 
-static mdns_cast_t *mdns_find_or_add(mdns_bag_t *bag, const char *instance) {
+static mdns_cast_t *mdns_find_or_add(mdns_bag_t *bag, const char *instance, tvcast_proto_t proto) {
 	for (int i = 0; i < bag->count; i++) {
-		if (strcasecmp(bag->items[i].instance, instance) == 0) {
+		if (bag->items[i].proto == proto && strcasecmp(bag->items[i].instance, instance) == 0) {
 			return &bag->items[i];
 		}
 	}
@@ -769,9 +776,22 @@ static mdns_cast_t *mdns_find_or_add(mdns_bag_t *bag, const char *instance) {
 	}
 	mdns_cast_t *c = &bag->items[bag->count++];
 	memset(c, 0, sizeof(*c));
+	c->proto = proto;
 	snprintf(c->instance, sizeof(c->instance), "%.*s", (int)sizeof(c->instance) - 1, instance);
-	c->port = 8009;
+	c->port = (proto == TVCAST_PROTO_AIRPLAY) ? 7000 : 8009;
 	return c;
+}
+
+static bool mdns_service_proto(const char *name, tvcast_proto_t *out) {
+	if (strcasestr(name, "_googlecast._tcp") != NULL) {
+		*out = TVCAST_PROTO_CAST;
+		return true;
+	}
+	if (strcasestr(name, "_airplay._tcp") != NULL) {
+		*out = TVCAST_PROTO_AIRPLAY;
+		return true;
+	}
+	return false;
 }
 
 static void mdns_note_host_ip(mdns_bag_t *bag, const char *host, const char *ip) {
@@ -822,23 +842,24 @@ static void mdns_parse_pkt(const uint8_t *pkt, size_t len, mdns_bag_t *bag) {
 			break;
 		}
 
-		if (rtype == 12 && strcasestr(name, "_googlecast._tcp") != NULL) { // PTR
+		tvcast_proto_t proto = TVCAST_PROTO_CAST;
+		if (rtype == 12 && mdns_service_proto(name, &proto)) { // PTR
 			char inst[160];
 			if (dns_read_name(pkt, len, off, inst, sizeof(inst)) > 0 && inst[0]) {
-				mdns_find_or_add(bag, inst);
+				mdns_find_or_add(bag, inst, proto);
 			}
-		} else if (rtype == 33 && strcasestr(name, "_googlecast._tcp") != NULL && rdlen >= 6) { // SRV
+		} else if (rtype == 33 && mdns_service_proto(name, &proto) && rdlen >= 6) { // SRV
 			uint16_t port = (uint16_t)((pkt[off + 4] << 8) | pkt[off + 5]);
 			char target[160];
 			if (dns_read_name(pkt, len, off + 6, target, sizeof(target)) > 0) {
-				mdns_cast_t *c = mdns_find_or_add(bag, name);
+				mdns_cast_t *c = mdns_find_or_add(bag, name, proto);
 				if (c) {
-					c->port = port ? port : 8009;
+					c->port = port ? port : (proto == TVCAST_PROTO_AIRPLAY ? 7000 : 8009);
 					snprintf(c->host, sizeof(c->host), "%s", target);
 				}
 			}
-		} else if (rtype == 16 && strcasestr(name, "_googlecast._tcp") != NULL) { // TXT
-			mdns_cast_t *c = mdns_find_or_add(bag, name);
+		} else if (rtype == 16 && mdns_service_proto(name, &proto)) { // TXT
+			mdns_cast_t *c = mdns_find_or_add(bag, name, proto);
 			if (c) {
 				size_t p = off;
 				size_t end = off + rdlen;
@@ -851,12 +872,33 @@ static void mdns_parse_pkt(const uint8_t *pkt, size_t len, mdns_bag_t *bag) {
 					size_t cp = slen < sizeof(kv) - 1 ? slen : sizeof(kv) - 1;
 					memcpy(kv, pkt + p, cp);
 					kv[cp] = '\0';
-					if (strncmp(kv, "fn=", 3) == 0 && kv[3]) {
-						snprintf(c->name, sizeof(c->name), "%.*s", (int)sizeof(c->name) - 1, kv + 3);
-					} else if (strncmp(kv, "id=", 3) == 0 && kv[3]) {
-						snprintf(c->id, sizeof(c->id), "%.*s", (int)sizeof(c->id) - 1, kv + 3);
-					} else if (strncmp(kv, "md=", 3) == 0 && kv[3]) {
-						snprintf(c->model, sizeof(c->model), "%.*s", (int)sizeof(c->model) - 1, kv + 3);
+					if (proto == TVCAST_PROTO_CAST) {
+						if (strncmp(kv, "fn=", 3) == 0 && kv[3]) {
+							snprintf(c->name, sizeof(c->name), "%.*s", (int)sizeof(c->name) - 1, kv + 3);
+						} else if (strncmp(kv, "id=", 3) == 0 && kv[3]) {
+							snprintf(c->id, sizeof(c->id), "%.*s", (int)sizeof(c->id) - 1, kv + 3);
+						} else if (strncmp(kv, "md=", 3) == 0 && kv[3]) {
+							snprintf(c->model, sizeof(c->model), "%.*s", (int)sizeof(c->model) - 1, kv + 3);
+						}
+					} else if (proto == TVCAST_PROTO_AIRPLAY) {
+						if (strncmp(kv, "deviceid=", 9) == 0 && kv[9]) {
+							snprintf(c->id, sizeof(c->id), "%.*s", (int)sizeof(c->id) - 1, kv + 9);
+						} else if (strncmp(kv, "model=", 6) == 0 && kv[6]) {
+							snprintf(c->model, sizeof(c->model), "%.*s", (int)sizeof(c->model) - 1, kv + 6);
+						} else if (strncmp(kv, "pk=", 3) == 0 && kv[3]) {
+							c->ap_needs_hap = true;
+						} else if (strncmp(kv, "flags=", 6) == 0 && kv[6]) {
+							c->ap_flags = (uint32_t)strtoul(kv + 6, NULL, 0);
+						} else if (strncmp(kv, "features=", 9) == 0 && kv[9]) {
+							const char *comma = strchr(kv + 9, ',');
+							if (comma && comma[1]) {
+								uint32_t hi = (uint32_t)strtoul(comma + 1, NULL, 0);
+								// Bits 38 (0x40), 46 (0x4000), 48 (0x10000), 51 (0x80000): HAP/CoreUtils pairing
+								if ((hi & 0x94040u) != 0) {
+									c->ap_needs_hap = true;
+								}
+							}
+						}
 					}
 					p += slen;
 				}
@@ -886,26 +928,40 @@ static void mdns_emit_bag(mdns_bag_t *bag, const char *my_ip) {
 		}
 		tvcast_device_t dev;
 		memset(&dev, 0, sizeof(dev));
-		dev.proto = TVCAST_PROTO_CAST;
+		dev.proto = c->proto;
 		snprintf(dev.ip, sizeof(dev.ip), "%s", c->ip);
-		dev.port = c->port ? c->port : 8009;
+		dev.port = c->port ? c->port : (c->proto == TVCAST_PROTO_AIRPLAY ? 7000 : 8009);
+		dev.ap_flags = c->ap_flags;
+		dev.ap_needs_hap = c->ap_needs_hap;
+
+		const char *prefix = (c->proto == TVCAST_PROTO_AIRPLAY) ? "airplay" : "cast";
 		if (c->id[0]) {
-			snprintf(dev.id, sizeof(dev.id), "cast:%s", c->id);
+			snprintf(dev.id, sizeof(dev.id), "%s:%.84s", prefix, c->id);
 		} else {
-			snprintf(dev.id, sizeof(dev.id), "cast:%s:%u", dev.ip, (unsigned)dev.port);
+			snprintf(dev.id, sizeof(dev.id), "%s:%s:%u", prefix, dev.ip, (unsigned)dev.port);
 		}
+
 		if (c->name[0]) {
 			snprintf(dev.name, sizeof(dev.name), "%s", c->name);
-		} else if (c->model[0]) {
-			snprintf(dev.name, sizeof(dev.name), "%s", c->model);
 		} else {
-			const char *dot = strchr(c->instance, '.');
-			size_t n = dot ? (size_t)(dot - c->instance) : strlen(c->instance);
-			if (n >= sizeof(dev.name)) {
-				n = sizeof(dev.name) - 1;
+			// For AirPlay, the friendly TV name is the mDNS instance label before "._airplay._tcp".
+			const char *svc = strcasestr(c->instance, "._airplay._tcp");
+			if (!svc) {
+				svc = strcasestr(c->instance, "._googlecast._tcp");
 			}
-			memcpy(dev.name, c->instance, n);
-			dev.name[n] = '\0';
+			if (!svc) {
+				svc = strchr(c->instance, '.');
+			}
+			size_t n = svc ? (size_t)(svc - c->instance) : strlen(c->instance);
+			if (n == 0 && c->model[0]) {
+				snprintf(dev.name, sizeof(dev.name), "%s", c->model);
+			} else {
+				if (n >= sizeof(dev.name)) {
+					n = sizeof(dev.name) - 1;
+				}
+				memcpy(dev.name, c->instance, n);
+				dev.name[n] = '\0';
+			}
 		}
 		devices_add(&dev);
 	}
@@ -913,9 +969,19 @@ static void mdns_emit_bag(mdns_bag_t *bag, const char *my_ip) {
 
 static void mdns_send_query(int fd) {
 	// DNS-SD PTR query for "_googlecast._tcp.local", QTYPE=PTR(12), QCLASS=IN(1)|QU(0x8000)
-	static const uint8_t Q[] = {
+	static const uint8_t Q_CAST[] = {
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		11,   '_',  'g',  'o',  'o',  'g',  'l',  'e',  'c',  'a',  's',  't',
+		4,    '_',  't',  'c',  'p',
+		5,    'l',  'o',  'c',  'a',  'l',
+		0,
+		0x00, 0x0C, // PTR
+		0x80, 0x01, // QU unicast-response + IN
+	};
+	// DNS-SD PTR query for "_airplay._tcp.local", QTYPE=PTR(12), QCLASS=IN(1)|QU(0x8000)
+	static const uint8_t Q_AIRPLAY[] = {
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		8,    '_',  'a',  'i',  'r',  'p',  'l',  'a',  'y',
 		4,    '_',  't',  'c',  'p',
 		5,    'l',  'o',  'c',  'a',  'l',
 		0,
@@ -927,7 +993,8 @@ static void mdns_send_query(int fd) {
 	dst.sin_family = AF_INET;
 	dst.sin_port = htons(5353);
 	inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
-	sendto(fd, Q, sizeof(Q), 0, (struct sockaddr *)&dst, sizeof(dst));
+	sendto(fd, Q_CAST, sizeof(Q_CAST), 0, (struct sockaddr *)&dst, sizeof(dst));
+	sendto(fd, Q_AIRPLAY, sizeof(Q_AIRPLAY), 0, (struct sockaddr *)&dst, sizeof(dst));
 }
 
 // --- SSDP & UPnP description XML parser for MediaRenderer:1 ---
@@ -2054,6 +2121,334 @@ static void run_dlna_session(const tvcast_device_t *dev) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// AirPlay 1 & AirPlay 2 (HAP transient / PIN pairing + HTTP /play) session
+// ---------------------------------------------------------------------------
+
+static void make_uuid_v4(char out[40]) {
+	uint8_t b[16];
+	int rfd = open("/dev/urandom", O_RDONLY);
+	bool ok = false;
+	if (rfd >= 0) {
+		ok = (read(rfd, b, sizeof(b)) == (ssize_t)sizeof(b));
+		close(rfd);
+	}
+	if (!ok) {
+		uint64_t t = (uint64_t)now_ms();
+		for (int i = 0; i < 16; i++) {
+			b[i] = (uint8_t)((t >> ((i & 7) * 8)) ^ (uint64_t)(i * 37 + 13));
+		}
+	}
+	b[6] = (uint8_t)((b[6] & 0x0F) | 0x40);
+	b[8] = (uint8_t)((b[8] & 0x3F) | 0x80);
+	snprintf(out, 40, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0], b[1], b[2], b[3],
+			 b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+static bool airplay_reconnect(airplay_conn_t *conn, const tvcast_device_t *dev, const char *session_id) {
+	if (conn->fd >= 0) {
+		close(conn->fd);
+		conn->fd = -1;
+	}
+	uint16_t port = dev->port ? dev->port : 7000;
+	int fd = tcp_connect_timeout(dev->ip, port, 4000);
+	if (fd < 0) {
+		return false;
+	}
+	airplay_conn_init(conn, fd, session_id);
+	return true;
+}
+
+static bool airplay_wait_for_pin(char *pin_out, size_t pin_cap) {
+	int64_t deadline = now_ms() + 90000;
+	pthread_mutex_lock(&state_lock);
+	cmd_pin_ready = false;
+	cmd_pin[0] = '\0';
+	sess_state = TVCAST_STATE_PIN_REQUIRED;
+	pthread_mutex_unlock(&state_lock);
+
+	for (;;) {
+		pthread_mutex_lock(&state_lock);
+		if (cmd_disconnect) {
+			pthread_mutex_unlock(&state_lock);
+			return false;
+		}
+		if (cmd_pin_ready) {
+			snprintf(pin_out, pin_cap, "%s", cmd_pin);
+			cmd_pin_ready = false;
+			cmd_pin[0] = '\0';
+			sess_state = TVCAST_STATE_CONNECTING;
+			sess_error[0] = '\0';
+			pthread_mutex_unlock(&state_lock);
+			return pin_out[0] != '\0';
+		}
+		pthread_mutex_unlock(&state_lock);
+
+		int64_t rem = deadline - now_ms();
+		if (rem <= 0) {
+			return false;
+		}
+		struct pollfd pfd = {.fd = wake_pipe[0], .events = POLLIN};
+		int wait_ms = rem > 300 ? 300 : (int)rem;
+		if (poll(&pfd, 1, wait_ms) > 0 && (pfd.revents & POLLIN)) {
+			drain_wake();
+		}
+	}
+}
+
+static bool airplay_authenticate_hap(airplay_conn_t *conn, const tvcast_device_t *dev, const char *session_id,
+									 bool try_transient_first) {
+	int st = 0;
+	uint8_t tlv_err = 0;
+
+	if (try_transient_first) {
+		if (airplay_hap_pair_transient(conn, "3939", &st, &tlv_err)) {
+			return true;
+		}
+	}
+
+	// Receiver requires an on-screen 4-digit PIN (Roku TV "First Time / Every Time",
+	// Apple TV passcode, etc.): trigger /pair-pin-start and ask the user.
+	for (int attempt = 0; attempt < 5; attempt++) {
+		if (!airplay_reconnect(conn, dev, session_id)) {
+			pthread_mutex_lock(&state_lock);
+			snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+			pthread_mutex_unlock(&state_lock);
+			return false;
+		}
+		airplay_pair_pin_start(conn, &st);
+
+		char pin[32] = "";
+		if (!airplay_wait_for_pin(pin, sizeof(pin))) {
+			return false;
+		}
+		if (airplay_hap_pair_transient(conn, pin, &st, &tlv_err)) {
+			return true;
+		}
+		pthread_mutex_lock(&state_lock);
+		snprintf(sess_error, sizeof(sess_error), "%s", tr("tvcast_pin_invalid"));
+		pthread_mutex_unlock(&state_lock);
+	}
+	return false;
+}
+
+static void run_airplay_session(const tvcast_device_t *dev) {
+	char session_id[40];
+	make_uuid_v4(session_id);
+
+	airplay_conn_t conn;
+	memset(&conn, 0, sizeof(conn));
+	conn.fd = -1;
+
+	if (!airplay_reconnect(&conn, dev, session_id)) {
+		pthread_mutex_lock(&state_lock);
+		snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+		pthread_mutex_unlock(&state_lock);
+		return;
+	}
+
+	bool pin_advertised = (dev->ap_flags & (0x08u | 0x200u)) != 0;
+	if (dev->ap_needs_hap || pin_advertised) {
+		if (!airplay_authenticate_hap(&conn, dev, session_id, !pin_advertised)) {
+			goto out;
+		}
+	} else {
+		// Probe unencrypted AirPlay 1 endpoint; upgrade to HAP if 403 / 470 returned.
+		airplay_http_resp_t probe;
+		if (!airplay_http_request(&conn, "GET", "/playback-info", NULL, NULL, NULL, 0, &probe)) {
+			pthread_mutex_lock(&state_lock);
+			snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+			pthread_mutex_unlock(&state_lock);
+			goto out;
+		}
+		int pst = probe.status;
+		airplay_resp_free(&probe);
+		if (pst == 403 || pst == 470 || pst == 401) {
+			if (!airplay_authenticate_hap(&conn, dev, session_id, true)) {
+				goto out;
+			}
+		}
+	}
+
+	pthread_mutex_lock(&state_lock);
+	sess_state = TVCAST_STATE_CONNECTED;
+	sess_error[0] = '\0';
+	pthread_mutex_unlock(&state_lock);
+
+	int64_t last_poll = 0;
+	bool was_playing = false;
+	double pending_seek = -1.0;
+	int64_t pending_seek_at = 0;
+
+	for (;;) {
+		pending_cmds_t c;
+		take_pending_cmds(&c);
+		if (c.do_disconnect) {
+			airplay_http_request(&conn, "POST", "/stop", NULL, NULL, NULL, 0, NULL);
+			break;
+		}
+
+		if (c.do_load) {
+			const char *mime = mime_for_path(c.load_path);
+			if (!mime) {
+				pthread_mutex_lock(&state_lock);
+				snprintf(sess_error, sizeof(sess_error), "%s", tr("tvcast_unsupported_format"));
+				pb_status = AUDIO_STATUS_STOPPED;
+				pthread_mutex_unlock(&state_lock);
+			} else {
+				uint32_t tok = http_set_media(c.load_path);
+				const char *ext = file_ext(c.load_path);
+				char media_url[256];
+				snprintf(media_url, sizeof(media_url), "http://%s:%u/media/%u.%s", local_ip, (unsigned)http_port, tok,
+						 ext[0] ? ext : "mp3");
+				char track_uuid[40];
+				make_uuid_v4(track_uuid);
+
+				uint8_t bplist[512];
+				size_t blen = airplay_build_play_bplist(media_url, 0.0, track_uuid, bplist, sizeof(bplist));
+				airplay_http_resp_t r;
+				bool ok = false;
+				if (blen > 0 && airplay_http_request(&conn, "POST", "/play", "application/x-apple-binary-plist", NULL,
+													 bplist, blen, &r)) {
+					if (r.status >= 200 && r.status < 300) {
+						ok = true;
+					} else if (r.status == 400 || r.status == 415 || r.status == 500) {
+						// Fallback to AirPlay 1 text/parameters body.
+						airplay_resp_free(&r);
+						char tparams[320];
+						int tpl = snprintf(tparams, sizeof(tparams), "Content-Location: %s\nStart-Position: 0.0\n",
+										   media_url);
+						if (tpl > 0 && airplay_http_request(&conn, "POST", "/play", "text/parameters", NULL,
+															(const uint8_t *)tparams, (size_t)tpl, &r)) {
+							ok = (r.status >= 200 && r.status < 300);
+						}
+					}
+					airplay_resp_free(&r);
+				}
+
+				if (ok) {
+					if (c.load_paused) {
+						airplay_http_request(&conn, "POST", "/rate?value=0.000000", NULL, NULL, NULL, 0, NULL);
+					}
+					if (c.load_pos > 1.0) {
+						pending_seek = c.load_pos;
+						pending_seek_at = now_ms() + 450;
+					} else {
+						pending_seek = -1.0;
+					}
+					was_playing = !c.load_paused;
+					pthread_mutex_lock(&state_lock);
+					sess_error[0] = '\0';
+					pb_status = c.load_paused ? AUDIO_STATUS_PAUSED : AUDIO_STATUS_PLAYING;
+					pb_pos = c.load_pos > 0 ? c.load_pos : 0.0;
+					pb_pos_ts = now_ms();
+					pb_completed = false;
+					pthread_mutex_unlock(&state_lock);
+				}
+			}
+		}
+
+		if (c.do_pause) {
+			if (!airplay_http_request(&conn, "POST", "/rate?value=0.000000", NULL, NULL, NULL, 0, NULL)) {
+				break;
+			}
+			was_playing = false;
+		}
+		if (c.do_play) {
+			if (!airplay_http_request(&conn, "POST", "/rate?value=1.000000", NULL, NULL, NULL, 0, NULL)) {
+				break;
+			}
+			was_playing = true;
+		}
+		if (c.do_stop) {
+			airplay_http_request(&conn, "POST", "/stop", NULL, NULL, NULL, 0, NULL);
+			was_playing = false;
+			pending_seek = -1.0;
+		}
+		if (c.do_seek) {
+			char spath[64];
+			snprintf(spath, sizeof(spath), "/scrub?position=%.3f", c.seek_pos);
+			airplay_http_request(&conn, "POST", spath, NULL, NULL, NULL, 0, NULL);
+			pending_seek = -1.0;
+		}
+		if (c.do_vol) {
+			char vpath[64];
+			snprintf(vpath, sizeof(vpath), "/volume?volume=%.2f", (double)c.vol_val / 100.0);
+			airplay_http_request(&conn, "POST", vpath, NULL, NULL, NULL, 0, NULL);
+		}
+
+		int64_t t = now_ms();
+		if (pending_seek > 0.0 && t >= pending_seek_at) {
+			char spath[64];
+			snprintf(spath, sizeof(spath), "/scrub?position=%.3f", pending_seek);
+			airplay_http_request(&conn, "POST", spath, NULL, NULL, NULL, 0, NULL);
+			pending_seek = -1.0;
+		}
+
+		if (t - last_poll >= AIRPLAY_POLL_INTERVAL_MS) {
+			last_poll = t;
+			airplay_http_resp_t pi_resp;
+			if (!airplay_http_request(&conn, "GET", "/playback-info", NULL, NULL, NULL, 0, &pi_resp)) {
+				break; // TV disconnected
+			}
+			airplay_playback_info_t info;
+			bool parsed = (pi_resp.status == 200 && pi_resp.body &&
+						   airplay_parse_playback_info(pi_resp.body, pi_resp.body_len, &info));
+			airplay_resp_free(&pi_resp);
+
+			if (parsed) {
+				if (pending_seek > 0.0 && info.has_ready && info.ready_to_play) {
+					char spath[64];
+					snprintf(spath, sizeof(spath), "/scrub?position=%.3f", pending_seek);
+					airplay_http_request(&conn, "POST", spath, NULL, NULL, NULL, 0, NULL);
+					pending_seek = -1.0;
+				}
+				pthread_mutex_lock(&state_lock);
+				if (info.has_position && info.position >= 0.0) {
+					pb_pos = info.position;
+					pb_pos_ts = now_ms();
+				}
+				if (info.has_duration && info.duration > 0.0) {
+					pb_dur = info.duration;
+				}
+				if (info.has_rate) {
+					if (info.rate > 0.01) {
+						pb_status = AUDIO_STATUS_PLAYING;
+						was_playing = true;
+					} else if (was_playing && info.has_duration && info.duration > 1.0 && info.has_position &&
+							   info.position >= info.duration - 1.5) {
+						pb_status = AUDIO_STATUS_STOPPED;
+						was_playing = false;
+						pb_completed = true;
+					} else if (info.has_ready && !info.ready_to_play && was_playing) {
+						pb_status = AUDIO_STATUS_STOPPED;
+						was_playing = false;
+						pb_completed = true;
+					} else if (pb_status == AUDIO_STATUS_PLAYING && info.has_ready && info.ready_to_play) {
+						pb_status = AUDIO_STATUS_PAUSED;
+						was_playing = false;
+					}
+				} else if (info.has_ready && !info.ready_to_play && was_playing) {
+					pb_status = AUDIO_STATUS_STOPPED;
+					was_playing = false;
+					pb_completed = true;
+				}
+				pthread_mutex_unlock(&state_lock);
+			}
+		}
+
+		struct pollfd pfd = {.fd = wake_pipe[0], .events = POLLIN};
+		if (poll(&pfd, 1, 250) > 0 && (pfd.revents & POLLIN)) {
+			drain_wake();
+		}
+	}
+
+out:
+	if (conn.fd >= 0) {
+		close(conn.fd);
+	}
+}
+
 static void *session_main(void *arg) {
 	(void)arg;
 	thread_be_background("tvcast-sess");
@@ -2074,6 +2469,8 @@ static void *session_main(void *arg) {
 
 	if (dev.proto == TVCAST_PROTO_CAST) {
 		run_cast_session(&dev);
+	} else if (dev.proto == TVCAST_PROTO_AIRPLAY) {
+		run_airplay_session(&dev);
 	} else {
 		run_dlna_session(&dev);
 	}
@@ -2135,6 +2532,8 @@ bool tvcast_connect(const tvcast_device_t *dev) {
 	cmd_stop = false;
 	cmd_seek = false;
 	cmd_volume = false;
+	cmd_pin_ready = false;
+	cmd_pin[0] = '\0';
 	sess_thread_running = true;
 	pthread_mutex_unlock(&state_lock);
 
@@ -2164,8 +2563,23 @@ void tvcast_disconnect(void) {
 	sess_state = TVCAST_STATE_IDLE;
 	memset(&active_dev, 0, sizeof(active_dev));
 	pb_completed = false;
+	cmd_pin_ready = false;
+	cmd_pin[0] = '\0';
 	pthread_mutex_unlock(&state_lock);
 }
+
+void tvcast_submit_pin(const char *pin) {
+	if (!pin || !pin[0]) {
+		return;
+	}
+	pthread_mutex_lock(&state_lock);
+	snprintf(cmd_pin, sizeof(cmd_pin), "%.*s", (int)sizeof(cmd_pin) - 1, pin);
+	cmd_pin_ready = true;
+	wake_session();
+	pthread_mutex_unlock(&state_lock);
+}
+
+void tvcast_cancel_pin(void) { tvcast_disconnect(); }
 
 bool tvcast_is_active(void) {
 	pthread_mutex_lock(&state_lock);

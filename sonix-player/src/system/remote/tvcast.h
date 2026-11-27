@@ -12,6 +12,8 @@
 //
 //   * Google Cast V2 (mDNS _googlecast._tcp + TLS :8009) for Android TV,
 //     Google TV, Chromecast, and Cast-enabled TVs/speakers.
+//   * AirPlay 1 & AirPlay 2 (mDNS _airplay._tcp + HAP transient/PIN pairing
+//     over HTTP :7000) for Roku TV, Apple TV, and AirPlay 2 TVs/speakers.
 //   * UPnP / DLNA Control Point (SSDP MediaRenderer:1 + SOAP) for Samsung,
 //     LG, soundbars, and AV receivers. Completely independent of the existing
 //     DLNA receiver (dlna.h / dmrd), which is left untouched.
@@ -25,8 +27,9 @@
 #define TVCAST_URL_MAX 512
 
 typedef enum {
-	TVCAST_PROTO_CAST = 0, // Google Cast (Android TV / Chromecast)
-	TVCAST_PROTO_DLNA = 1, // UPnP / DLNA MediaRenderer
+	TVCAST_PROTO_CAST = 0,    // Google Cast (Android TV / Chromecast)
+	TVCAST_PROTO_DLNA = 1,    // UPnP / DLNA MediaRenderer
+	TVCAST_PROTO_AIRPLAY = 2, // AirPlay 1 / AirPlay 2 (Roku TV / Apple TV / Smart TV)
 } tvcast_proto_t;
 
 typedef struct {
@@ -37,11 +40,14 @@ typedef struct {
 	uint16_t port;
 	char control_url[TVCAST_URL_MAX]; // UPnP AVTransport control URL
 	char rc_url[TVCAST_URL_MAX];      // UPnP RenderingControl control URL
+	uint32_t ap_flags;                // AirPlay mDNS flags bitmask
+	bool ap_needs_hap;                // AirPlay 2 HAP pairing advertised
 } tvcast_device_t;
 
 typedef enum {
 	TVCAST_STATE_IDLE = 0,
 	TVCAST_STATE_CONNECTING,
+	TVCAST_STATE_PIN_REQUIRED, // AirPlay TV is displaying a 4-digit pairing code
 	TVCAST_STATE_CONNECTED,
 } tvcast_state_t;
 
@@ -57,6 +63,8 @@ int tvcast_get_devices(tvcast_device_t *out, int max);
 // Session lifecycle.
 bool tvcast_connect(const tvcast_device_t *dev);
 void tvcast_disconnect(void);
+void tvcast_submit_pin(const char *pin);
+void tvcast_cancel_pin(void);
 
 // State queries (non-blocking, thread-safe).
 bool tvcast_is_active(void);
