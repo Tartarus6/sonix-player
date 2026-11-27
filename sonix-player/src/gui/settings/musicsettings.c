@@ -1419,8 +1419,31 @@ static void track_artist_cb(lv_event_t *e) {
 
 static lv_obj_t *coverflow_switch;
 
+static void coverflow_sync_switch(void) {
+	if (!coverflow_switch) {
+		return;
+	}
+	if (music_tile_in_use(MUSIC_TILE_COVERFLOW)) {
+		lv_obj_add_state(coverflow_switch, LV_STATE_CHECKED);
+	} else {
+		lv_obj_remove_state(coverflow_switch, LV_STATE_CHECKED);
+	}
+}
+
 static void coverflow_cb(lv_event_t *e) {
-	coverflow_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+	coverflow_set_enabled(on);
+	if (on) {
+		music_tiles_move_in_use(MUSIC_TILE_COVERFLOW, music_tiles_in_use_count());
+	} else {
+		music_tiles_move_hidden(MUSIC_TILE_COVERFLOW, 0);
+	}
+	coverflow_sync_switch();
+}
+
+static void library_screen_loaded_cb(lv_event_t *e) {
+	(void)e;
+	coverflow_sync_switch();
 }
 
 static lv_obj_t *cover_accent_switch;
@@ -1499,15 +1522,11 @@ static void build_library_page(gui_config_t *cfg) {
 		lv_obj_add_state(pixel_library_switch, LV_STATE_CHECKED);
 	}
 
-	// The album carousel. Off by default: it is a second way into the records,
-	// not a replacement for the list, and the covers it draws are decoded at a
-	// size the lists never ask for -- so switching it on fills the thumbnail
-	// database with rather bigger pictures the first time it is flicked through.
+	// Cover Flow in the Music menu and Pixel Library tabs.
 	settingsrow_toggle(container, "cover_flow", &coverflow_switch, coverflow_cb);
 	option_note(container, "cover_flow_note");
-	if (coverflow_enabled()) {
-		lv_obj_add_state(coverflow_switch, LV_STATE_CHECKED);
-	}
+	coverflow_sync_switch();
+	lv_obj_add_event_cb(library_screen, library_screen_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 
 	// On: an artist, a genre or a year is a list of its records. Off: a flat
 	// list of its tracks, with the grouping button in the corner on an

@@ -43,6 +43,7 @@ static void open_most_played(void) {
 }
 static void open_browse(void) { switch_screen(browser_screen); }
 static void open_playlists(void) { playlistpage_open(); }
+static void open_coverflow(void) { coverflow_open(); }
 
 static lv_obj_t *tile_grid;
 static gui_config_t *grid_cfg;
@@ -74,6 +75,7 @@ static const struct {
 								{"music_most_played", &icon_menu_most_played, NULL, open_most_played}},
 	[MUSIC_TILE_PLAYLISTS] = {"playlists", {"playlists", &icon_menu_playlist, NULL, open_playlists}},
 	[MUSIC_TILE_BROWSE] = {"browse", {"music_browse", &icon_menu_explorer, NULL, open_browse}},
+	[MUSIC_TILE_COVERFLOW] = {"coverflow", {"cover_flow", &icon_menu_album, NULL, open_coverflow}},
 };
 
 static music_tile_t in_use[MUSIC_TILE_COUNT];
@@ -182,6 +184,11 @@ static void list_insert(music_tile_t *list, int *n, music_tile_t tile, int posit
 	memmove(&list[position + 1], &list[position], (size_t)(*n - position) * sizeof(*list));
 	list[position] = tile;
 	(*n)++;
+}
+
+bool music_tile_in_use(music_tile_t tile) {
+	order_load();
+	return listed(in_use, in_use_n, tile);
 }
 
 int music_tiles_in_use_count(void) {
@@ -382,10 +389,6 @@ void music_init(gui_config_t *cfg) {
 	tile_grid = grid;
 	gridpage_set_scrolling(grid);
 	music_rebuild_tiles();
-
-	// The pull from the bottom edge that opens the album carousel. It goes on
-	// the grid because that is where a tile's press stops bubbling.
-	coverflow_attach_edge(grid, cfg);
 
 	// Two buttons in the corner, so the heading has to be told to clear them.
 	settingsrow_title_corner_slots(settingsrow_title(music_screen, cfg, "music"), cfg, 2);

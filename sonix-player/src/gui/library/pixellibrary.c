@@ -1,5 +1,6 @@
 #include "pixellibrary.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,13 +43,19 @@
 #define ROW_GAP 8
 #define ROW_THUMB 56
 #define THUMB_SIZE 72 // what the rows ask the loader for
-#define POLL_MS 40
+#define POLL_MS 25
+#define SETTLE_MS 60
+#define SYNC_BUDGET_IDLE 6
+#define SYNC_BUDGET_SCROLL 2
 
 // How many cards or rows exist: enough for a screen and a little over, reused
 // as the list scrolls. Each one has its own slot in the cover loader.
 #define POOL COVERLOADER_PIXELLIB_COUNT
 #define WINDOW_ROWS 64
 #define PLAYLISTS_MAX 256
+
+#define TONE_CACHE_N 128
+#define NOART_CACHE_N 64
 
 typedef enum { MODE_NONE, MODE_ALBUMS, MODE_TRACKS, MODE_NAMES, MODE_PLAYLISTS, MODE_BROWSE } mode_t_;
 
@@ -61,8 +68,10 @@ typedef struct {
 	lv_obj_t *title;
 	lv_obj_t *sub;
 	cover_image_t cover;
+	uint64_t cover_hash;
 	int index;
 	bool pending;
+	bool need_cover;
 } item_t;
 
 static gui_config_t *cfg_saved;
@@ -85,6 +94,14 @@ static lv_obj_t *sort_btn, *cols_btn;
 static item_t pool[POOL];
 static int pool_n;
 static lv_timer_t *cover_poll;
+static lv_timer_t *settle_timer;
+
+typedef struct {
+	uint64_t hash;
+	uint32_t tone;
+} tone_entry_t;
+static tone_entry_t tone_cache[TONE_CACHE_N];
+static uint64_t noart_cache[NOART_CACHE_N];
 
 // The list behind the current tab.
 static library_index_t *ix;
@@ -173,13 +190,55 @@ static void list_close(void) {
 // The pictures
 // ---------------------------------------------------------------------------
 
+static uint64_t path_hash(const char *s) {
+	uint64_t h = 14695981039346656037ULL;
+	for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+		h ^= *p;
+		h *= 1099511628211ULL;
+	}
+	return h ? h : 1;
+}
+
+static bool tone_cache_get(uint64_t h, uint32_t *out) {
+	if (!h) {
+		return false;
+	}
+	tone_entry_t *e = &tone_cache[h & (TONE_CACHE_N - 1)];
+	if (e->hash == h) {
+		*out = e->tone;
+		return true;
+	}
+	return false;
+}
+
+static void tone_cache_put(uint64_t h, uint32_t tone) {
+	if (!h) {
+		return;
+	}
+	tone_entry_t *e = &tone_cache[h & (TONE_CACHE_N - 1)];
+	e->hash = h;
+	e->tone = tone;
+}
+
+static bool noart_known(uint64_t h) { return h && noart_cache[h & (NOART_CACHE_N - 1)] == h; }
+
+static void noart_mark(uint64_t h) {
+	if (h) {
+		noart_cache[h & (NOART_CACHE_N - 1)] = h;
+	}
+}
+
 static int slot_of(const item_t *it) { return COVERLOADER_PIXELLIB_BASE + (int)(it - pool); }
+
+static int cover_size_for_mode(void) { return mode == MODE_ALBUMS ? card_w : THUMB_SIZE; }
 
 static void item_drop_cover(item_t *it) {
 	if (it->pending) {
 		coverloader_release(slot_of(it));
 		it->pending = false;
 	}
+	it->need_cover = false;
+	it->cover_hash = 0;
 	if (it->thumb) {
 		lv_image_set_src(it->thumb, NULL);
 	}
@@ -203,6 +262,26 @@ static void card_tint(item_t *it, uint32_t tone) {
 	lv_obj_set_style_bg_grad_color(it->panel, base, 0);
 }
 
+static void item_apply_cover(item_t *it, const cover_image_t *c) {
+	cover_free(&it->cover);
+	it->cover = *c;
+	it->cover.dsc.data = it->cover.pixels;
+	lv_image_set_src(it->thumb, &it->cover.dsc);
+	lv_obj_set_hidden(it->thumb, false);
+	if (it->initial) {
+		lv_obj_set_hidden(it->initial, true);
+	}
+	it->need_cover = false;
+	if (mode == MODE_ALBUMS) {
+		uint32_t tone = 0;
+		if (!tone_cache_get(it->cover_hash, &tone)) {
+			tone = it->cover.has_tone ? it->cover.tone : cover_dominant_tone(&it->cover);
+			tone_cache_put(it->cover_hash, tone);
+		}
+		card_tint(it, tone);
+	}
+}
+
 static void poll_cb(lv_timer_t *timer) {
 	bool any = false;
 	for (int i = 0; i < pool_n; i++) {
@@ -214,17 +293,9 @@ static void poll_cb(lv_timer_t *timer) {
 		bool finished = false;
 		memset(&c, 0, sizeof(c));
 		if (coverloader_take(slot_of(it), &c, &finished)) {
-			cover_free(&it->cover);
-			it->cover = c;
-			it->cover.dsc.data = it->cover.pixels;
-			lv_image_set_src(it->thumb, &it->cover.dsc);
-			lv_obj_set_hidden(it->thumb, false);
-			if (it->initial) {
-				lv_obj_set_hidden(it->initial, true);
-			}
-			if (mode == MODE_ALBUMS) {
-				card_tint(it, it->cover.has_tone ? it->cover.tone : cover_dominant_tone(&it->cover));
-			}
+			item_apply_cover(it, &c);
+		} else if (finished) {
+			noart_mark(it->cover_hash);
 		}
 		it->pending = !finished;
 		any |= it->pending;
@@ -234,16 +305,98 @@ static void poll_cb(lv_timer_t *timer) {
 	}
 }
 
-static void item_request_cover(item_t *it, const char *path, int size) {
+static void item_request_cover(item_t *it, const char *path, int size, bool defer_uncached, int *sync_budget) {
 	item_drop_cover(it);
 	lv_obj_set_hidden(it->thumb, true);
 	if (it->initial) {
 		lv_obj_set_hidden(it->initial, false);
 	}
-	if (path && path[0]) {
-		coverloader_request(slot_of(it), path, size);
-		it->pending = true;
-		lv_timer_resume(cover_poll);
+	if (!path || !path[0]) {
+		return;
+	}
+
+	uint64_t h = path_hash(path);
+	it->cover_hash = h;
+	if (noart_known(h)) {
+		return;
+	}
+
+	if (mode == MODE_ALBUMS) {
+		uint32_t tone = 0;
+		if (tone_cache_get(h, &tone)) {
+			card_tint(it, tone);
+		}
+	}
+
+	// Fast synchronous hit from the on-disk thumbnail database: zero decode,
+	// no timer round-trip, no placeholder flash.
+	if (sync_budget && *sync_budget > 0) {
+		cover_image_t cached;
+		if (cover_thumb_cached(path, size, &cached)) {
+			(*sync_budget)--;
+			item_apply_cover(it, &cached);
+			return;
+		}
+	}
+
+	if (defer_uncached) {
+		it->need_cover = true;
+		return;
+	}
+
+	coverloader_request(slot_of(it), path, size);
+	it->pending = true;
+	lv_timer_resume(cover_poll);
+}
+
+// Once a scroll settles, fulfill deferred covers starting with the ones
+// actually visible on screen before any overdraw rows.
+static void settle_cb(lv_timer_t *timer) {
+	lv_timer_pause(timer);
+	if (mode == MODE_NONE || mode == MODE_BROWSE || mode == MODE_PLAYLISTS || pool_n == 0) {
+		return;
+	}
+	int top = lv_obj_get_scroll_y(list) - STRIP_H;
+	if (top < 0) {
+		top = 0;
+	}
+	int per = mode == MODE_ALBUMS ? cols : 1;
+	int vis_first = (top / pitch) * per;
+	int vis_rows = (lv_obj_get_height(list) + pitch - 1) / pitch + 1;
+	int vis_last = vis_first + vis_rows * per;
+	int size = cover_size_for_mode();
+	int sync_budget = SYNC_BUDGET_IDLE;
+
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < pool_n; i++) {
+			item_t *it = &pool[i];
+			if (!it->need_cover || it->pending || it->index < 0) {
+				continue;
+			}
+			bool visible = it->index >= vis_first && it->index < vis_last;
+			if ((pass == 0) != visible) {
+				continue;
+			}
+			it->need_cover = false;
+			const winrow_t *r = row_at(it->index);
+			if (!r || !r->has_path) {
+				continue;
+			}
+			if (noart_known(it->cover_hash)) {
+				continue;
+			}
+			if (sync_budget > 0) {
+				cover_image_t cached;
+				if (cover_thumb_cached(r->path, size, &cached)) {
+					sync_budget--;
+					item_apply_cover(it, &cached);
+					continue;
+				}
+			}
+			coverloader_request(slot_of(it), r->path, size);
+			it->pending = true;
+			lv_timer_resume(cover_poll);
+		}
 	}
 }
 
@@ -387,7 +540,7 @@ static int item_y(int index) {
 	return STRIP_H + index * pitch;
 }
 
-static void item_bind(item_t *it, int index) {
+static void item_bind(item_t *it, int index, bool scrolling, int *sync_budget) {
 	it->index = index;
 	if (mode == MODE_ALBUMS) {
 		lv_obj_set_pos(it->obj, pad + (index % cols) * (card_w + CARD_GAP), item_y(index));
@@ -404,7 +557,7 @@ static void item_bind(item_t *it, int index) {
 		}
 		lv_label_set_text_fmt(it->sub, tr("pixellib_songs"), pl_counts[index]);
 		set_initial(it, name);
-		item_request_cover(it, NULL, THUMB_SIZE);
+		item_request_cover(it, NULL, THUMB_SIZE, scrolling, sync_budget);
 		return;
 	}
 
@@ -412,21 +565,25 @@ static void item_bind(item_t *it, int index) {
 	if (!r) {
 		lv_label_set_text(it->title, "");
 		lv_label_set_text(it->sub, "");
-		item_request_cover(it, NULL, THUMB_SIZE);
+		item_request_cover(it, NULL, THUMB_SIZE, scrolling, sync_budget);
 		return;
 	}
-	lv_label_set_text(it->title, r->name);
-	lv_label_set_text(it->sub, r->artist);
-	set_initial(it, r->name);
+	char clean_title[256];
+	const char *display_name = r->name;
 	if (mode == MODE_ALBUMS) {
+		library_album_title(r->name, clean_title, sizeof(clean_title));
+		display_name = clean_title;
 		card_tint(it, 0);
 	}
-	item_request_cover(it, r->has_path ? r->path : NULL, mode == MODE_ALBUMS ? card_w : THUMB_SIZE);
+	lv_label_set_text(it->title, display_name);
+	lv_label_set_text(it->sub, r->artist);
+	set_initial(it, display_name);
+	item_request_cover(it, r->has_path ? r->path : NULL, cover_size_for_mode(), scrolling, sync_budget);
 }
 
 static int items_total(void) { return mode == MODE_PLAYLISTS ? pl_n : count; }
 
-static void window_update(void) {
+static void window_update_ex(bool scrolling) {
 	if (mode == MODE_NONE || mode == MODE_BROWSE || pool_n == 0) {
 		return;
 	}
@@ -436,9 +593,9 @@ static void window_update(void) {
 		top = 0;
 	}
 	int per = mode == MODE_ALBUMS ? cols : 1;
-	int first = top / pitch * per;
+	int vis_first = (top / pitch) * per;
 	// Leave one row above in hand for a flick back up.
-	first -= per;
+	int first = vis_first - per;
 	if (first < 0) {
 		first = 0;
 	}
@@ -454,17 +611,41 @@ static void window_update(void) {
 			it->index = -1;
 		}
 	}
-	for (int index = first; index < last; index++) {
-		item_t *it = &pool[index % pool_n];
-		if (it->index != index) {
-			item_bind(it, index);
+	int sync_budget = scrolling ? SYNC_BUDGET_SCROLL : SYNC_BUDGET_IDLE;
+	bool any_deferred = false;
+	// Bind visible entries first so on-screen covers claim sync hits and worker
+	// slots ahead of offscreen overdraw rows.
+	int vis_rows = (lv_obj_get_height(list) + pitch - 1) / pitch + 1;
+	int vis_last = vis_first + vis_rows * per;
+	if (vis_last > last) {
+		vis_last = last;
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		for (int index = first; index < last; index++) {
+			bool visible = index >= vis_first && index < vis_last;
+			if ((pass == 0) != visible) {
+				continue;
+			}
+			item_t *it = &pool[index % pool_n];
+			if (it->index != index) {
+				item_bind(it, index, scrolling || !visible, &sync_budget);
+			}
+			if (it->need_cover) {
+				any_deferred = true;
+			}
 		}
+	}
+	if (any_deferred && settle_timer) {
+		lv_timer_reset(settle_timer);
+		lv_timer_resume(settle_timer);
 	}
 }
 
+static void window_update(void) { window_update_ex(false); }
+
 static void scroll_cb(lv_event_t *e) {
 	(void)e;
-	window_update();
+	window_update_ex(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -573,6 +754,9 @@ static void strip_click_cb(lv_event_t *e) {
 // ---------------------------------------------------------------------------
 
 static void pool_clear(void) {
+	if (settle_timer) {
+		lv_timer_pause(settle_timer);
+	}
 	for (int i = 0; i < pool_n; i++) {
 		item_drop_cover(&pool[i]);
 	}
@@ -800,6 +984,10 @@ static void tab_click_cb(lv_event_t *e) {
 		return;
 	}
 	music_tile_t t = (music_tile_t)(intptr_t)lv_event_get_user_data(e);
+	if (t == MUSIC_TILE_COVERFLOW) {
+		coverflow_open();
+		return;
+	}
 	if (t == current_tile) {
 		return;
 	}
@@ -821,7 +1009,9 @@ void pixellibrary_refresh_tabs(void) {
 	for (int i = 0; i < tab_n; i++) {
 		music_tile_t t = music_tiles_in_use_at(i);
 		tab_tiles[i] = t;
-		current_there |= t == current_tile;
+		if (t != MUSIC_TILE_COVERFLOW && t == current_tile) {
+			current_there = true;
+		}
 		lv_obj_t *b = lv_button_create(tabs);
 		lv_obj_remove_style_all(b);
 		lv_obj_set_size(b, LV_SIZE_CONTENT, TAB_H);
@@ -836,9 +1026,15 @@ void pixellibrary_refresh_tabs(void) {
 		lv_obj_center(l);
 		tab_btns[i] = b;
 	}
-	// The tab that was open may have just been taken off: the first one then.
+	// The tab that was open may have just been taken off: the first content tab then.
 	if (!current_there && tab_n > 0) {
-		current_tile = tab_tiles[0];
+		current_tile = MUSIC_TILE_ALBUMS;
+		for (int i = 0; i < tab_n; i++) {
+			if (tab_tiles[i] != MUSIC_TILE_COVERFLOW) {
+				current_tile = tab_tiles[i];
+				break;
+			}
+		}
 	}
 	tabs_paint();
 	if (shown) {
@@ -897,6 +1093,7 @@ static void screen_unloaded_cb(lv_event_t *e) {
 static void screen_loaded_cb(lv_event_t *e) {
 	(void)e;
 	if (shown && mode == MODE_NONE) {
+		memset(noart_cache, 0, sizeof(noart_cache));
 		content_build();
 	}
 }
@@ -929,7 +1126,8 @@ void pixellibrary_create(lv_obj_t *screen, gui_config_t *cfg) {
 	pl_names = calloc(PLAYLISTS_MAX, sizeof(pl_names[0]));
 	pl_counts = calloc(PLAYLISTS_MAX, sizeof(int));
 	int saved = (int)config_get_int("library", "pixel_tab", MUSIC_TILE_ALBUMS);
-	current_tile = saved >= 0 && saved < MUSIC_TILE_COUNT ? (music_tile_t)saved : MUSIC_TILE_ALBUMS;
+	current_tile = (saved >= 0 && saved < MUSIC_TILE_COUNT && saved != MUSIC_TILE_COVERFLOW) ? (music_tile_t)saved
+																							 : MUSIC_TILE_ALBUMS;
 
 	int top = cfg->top_bar_height;
 	root = lv_obj_create(screen);
@@ -980,8 +1178,6 @@ void pixellibrary_create(lv_obj_t *screen, gui_config_t *cfg) {
 	lv_obj_add_event_cb(list, scroll_cb, LV_EVENT_SCROLL, NULL);
 	player_sheet_attach_drag(list, true);
 	switcher_attach_back_gesture(list);
-	// The pull from the bottom edge into the album carousel, as on the tiles.
-	coverflow_attach_edge(list, cfg);
 	body = plain(list);
 	lv_obj_set_size(body, scr_w, STRIP_H);
 	lv_obj_set_event_bubble(body, true);
@@ -995,6 +1191,8 @@ void pixellibrary_create(lv_obj_t *screen, gui_config_t *cfg) {
 
 	cover_poll = lv_timer_create(poll_cb, POLL_MS, NULL);
 	lv_timer_pause(cover_poll);
+	settle_timer = lv_timer_create(settle_cb, SETTLE_MS, NULL);
+	lv_timer_pause(settle_timer);
 
 	lv_obj_add_event_cb(screen, screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	lv_obj_add_event_cb(screen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);

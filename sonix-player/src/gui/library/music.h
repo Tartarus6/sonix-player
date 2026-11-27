@@ -24,8 +24,12 @@ typedef enum {
 	MUSIC_TILE_MOST_PLAYED,
 	MUSIC_TILE_PLAYLISTS,
 	MUSIC_TILE_BROWSE,
+	MUSIC_TILE_COVERFLOW,
 	MUSIC_TILE_COUNT,
 } music_tile_t;
+
+// Whether `tile` is currently among the active Music tiles.
+bool music_tile_in_use(music_tile_t tile);
 
 // The tiles on the page, in order, and the ones left out. Read by the page that
 // arranges them (Music settings > Library > Rearrange main page), which moves them with the two calls below; every move is saved and the
