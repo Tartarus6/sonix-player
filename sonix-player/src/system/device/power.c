@@ -24,6 +24,7 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/remote/sonixlink.h"
+#include "src/system/remote/tvcast.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastdl.h"
@@ -642,7 +643,8 @@ static bool wifi_in_use(void) {
 		   wifitransfer_get_enabled() || qobuzcache_downloading_id() > 0 ||
 		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
-		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy();
+		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy() ||
+		   tvcast_is_active() || tvcast_scan_running();
 }
 
 // Pushes the next suspend attempt out by the anti-hammer delay. A radio that has
@@ -697,6 +699,7 @@ static bool player_is_busy(bool playing, uint32_t input_idle) {
 		   gearboy_running() ||					   // the emulator
 		   library_scan_running() ||			   // a scan, which is also writing to the card
 		   audiobookdb_scan_running() || wifitransfer_running() || dlna_running() || airplay_running() ||
+		   tvcast_is_active() ||
 		   sonixlink_is_connected() || // a phone driving the player, not a switch left on
 		   qobuzcache_downloading_id() > 0 || tidalcache_downloading_id() > 0 || podcastcache_downloading_id() > 0 ||
 		   ota_busy(); // a firmware update being fetched
@@ -1038,6 +1041,7 @@ void power_shutdown(void) {
 	tidalcache_clear_on_exit();
 	podcastcache_clear_on_exit();
 	dlna_clear_on_exit();
+	tvcast_shutdown();
 
 	// Dark the panel first: `poweroff` goes through init's shutdown hooks,
 	// which it must -- the raw syscall with USB attached leaves the PMIC to

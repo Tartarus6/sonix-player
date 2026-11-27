@@ -28,6 +28,7 @@ typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_st SSL;
 typedef struct ssl_method_st SSL_METHOD;
 
+#define SSL_VERIFY_NONE 0x00
 #define SSL_VERIFY_PEER 0x01
 
 // SSL_ctrl() commands. Both are ancient and fixed.
@@ -76,6 +77,7 @@ struct openssl_api {
 	int (*SSL_connect)(SSL *);
 	int (*SSL_read)(SSL *, void *buf, int num);
 	int (*SSL_write)(SSL *, const void *buf, int num);
+	int (*SSL_pending)(const SSL *);
 	int (*SSL_shutdown)(SSL *);
 	int (*SSL_get_error)(const SSL *, int ret);
 	long (*SSL_get_verify_result)(const SSL *);
@@ -95,6 +97,9 @@ static enum { LOAD_UNTRIED, LOAD_OK, LOAD_FAILED } load_state = LOAD_UNTRIED;
 static pthread_mutex_t load_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static SSL_CTX *shared_ctx;
+static SSL_CTX *insecure_ctx;
+static bool symbols_loaded;
+static bool symbols_tried;
 static char ca_source[512];
 static char version_text[128];
 static char card_root[256];
@@ -156,6 +161,7 @@ static bool load_symbols(void) {
 	BIND(lib_ssl, SSL_connect);
 	BIND(lib_ssl, SSL_read);
 	BIND(lib_ssl, SSL_write);
+	BIND(lib_ssl, SSL_pending);
 	BIND(lib_ssl, SSL_shutdown);
 	BIND(lib_ssl, SSL_get_error);
 	BIND(lib_ssl, SSL_get_verify_result);
@@ -233,6 +239,35 @@ static bool load_ca(SSL_CTX *ctx) {
 // Everything one-time: the libraries, the symbols, the context and its trust
 // store. Building the context per connection would re-parse the whole PEM
 // bundle for every station.
+static bool ensure_symbols_locked(void) {
+	if (!symbols_tried) {
+		symbols_tried = true;
+		symbols_loaded = load_symbols();
+	}
+	return symbols_loaded;
+}
+
+static bool ensure_insecure_ctx(void) {
+	pthread_mutex_lock(&load_lock);
+	if (insecure_ctx) {
+		pthread_mutex_unlock(&load_lock);
+		return true;
+	}
+	if (!ensure_symbols_locked()) {
+		pthread_mutex_unlock(&load_lock);
+		return false;
+	}
+	insecure_ctx = api.SSL_CTX_new(api.TLS_client_method());
+	if (!insecure_ctx) {
+		pthread_mutex_unlock(&load_lock);
+		return false;
+	}
+	api.SSL_CTX_ctrl(insecure_ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, NULL);
+	api.SSL_CTX_set_verify(insecure_ctx, SSL_VERIFY_NONE, NULL);
+	pthread_mutex_unlock(&load_lock);
+	return true;
+}
+
 static bool ensure_loaded(void) {
 	pthread_mutex_lock(&load_lock);
 	if (load_state != LOAD_UNTRIED) {
@@ -241,7 +276,7 @@ static bool ensure_loaded(void) {
 	}
 	load_state = LOAD_FAILED;
 
-	if (!load_symbols()) {
+	if (!ensure_symbols_locked()) {
 		pthread_mutex_unlock(&load_lock);
 		return false;
 	}
@@ -426,6 +461,58 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	}
 	c->ssl = ssl;
 	return c;
+}
+
+tls_conn_t *tls_client_insecure(int fd, char *err, size_t err_size) {
+	if (err && err_size) {
+		err[0] = '\0';
+	}
+	if (fd < 0) {
+		return NULL;
+	}
+	if (!ensure_insecure_ctx()) {
+		if (err) {
+			snprintf(err, err_size, "%s", tr("tls_unsupported"));
+		}
+		return NULL;
+	}
+
+	SSL *ssl = api.SSL_new(insecure_ctx);
+	if (!ssl) {
+		if (err) {
+			snprintf(err, err_size, "%s", tr("tls_no_memory"));
+		}
+		return NULL;
+	}
+	if (api.SSL_set_fd(ssl, fd) != 1) {
+		api.SSL_free(ssl);
+		if (err) {
+			snprintf(err, err_size, "%s", tr("tls_handshake_failed"));
+		}
+		return NULL;
+	}
+	int ret = api.SSL_connect(ssl);
+	if (ret != 1) {
+		if (err) {
+			explain_failure(ssl, ret, err, err_size);
+		}
+		api.SSL_free(ssl);
+		return NULL;
+	}
+	tls_conn_t *c = calloc(1, sizeof(*c));
+	if (!c) {
+		api.SSL_free(ssl);
+		return NULL;
+	}
+	c->ssl = ssl;
+	return c;
+}
+
+int tls_pending(tls_conn_t *c) {
+	if (!c || !c->ssl || !api.SSL_pending) {
+		return 0;
+	}
+	return api.SSL_pending(c->ssl);
 }
 
 int tls_read(tls_conn_t *c, void *buf, int len) {

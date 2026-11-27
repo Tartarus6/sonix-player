@@ -4,6 +4,7 @@
 #include "src/system/audio/audio.h"
 #include "src/system/library/library.h"
 #include "src/system/library/metadata.h"
+#include "src/system/remote/tvcast.h"
 
 // Full snapshot of everything the UI cares about: what is playing, how far into
 // it playback has got, the loaded track's metadata, battery, and volume. Each
@@ -235,5 +236,9 @@ void device_state_refresh_battery(void);
 void device_state_remember_note(void);
 void device_state_remember_flush(void);
 void device_state_remember_restored(const char *path, double position);
+
+// Seamless handoff between local HiBy audio and a remote TV (Google Cast / DLNA).
+void device_state_tvcast_connect(const tvcast_device_t *dev);
+void device_state_tvcast_disconnect(void);
 
 #endif // DEVICE_STATE_H
