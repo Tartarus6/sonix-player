@@ -1287,6 +1287,14 @@ void ap_hap_derive_control_keys(const uint8_t *secret, size_t secret_len, uint8_
 	ap_hkdf_sha512(secret, secret_len, salt, sizeof(salt) - 1, rinfo, sizeof(rinfo) - 1, read_key, 32);
 }
 
+void ap_hap_derive_event_keys(const uint8_t *secret, size_t secret_len, uint8_t write_key[32], uint8_t read_key[32]) {
+	static const uint8_t salt[] = "Events-Salt";
+	static const uint8_t winfo[] = "Events-Write-Encryption-Key";
+	static const uint8_t rinfo[] = "Events-Read-Encryption-Key";
+	ap_hkdf_sha512(secret, secret_len, salt, sizeof(salt) - 1, winfo, sizeof(winfo) - 1, write_key, 32);
+	ap_hkdf_sha512(secret, secret_len, salt, sizeof(salt) - 1, rinfo, sizeof(rinfo) - 1, read_key, 32);
+}
+
 // ---------------------------------------------------------------------------
 // HAP Encrypted Socket Framing + HTTP/1.1 Request/Response
 // ---------------------------------------------------------------------------
@@ -1864,6 +1872,8 @@ bool airplay_hap_pair_transient(airplay_conn_t *c, const char *pin, int *http_st
 		return false;
 	}
 	uint8_t wkey[32], rkey[32];
+	memcpy(c->shared_secret, srp.session_key, 64);
+	c->shared_secret_len = 64;
 	ap_hap_derive_control_keys(srp.session_key, 64, wkey, rkey);
 	airplay_conn_enable_encryption(c, wkey, rkey);
 	return true;
@@ -2084,6 +2094,8 @@ bool airplay_hap_pair_verify(airplay_conn_t *c, const airplay_hap_creds_t *creds
 	airplay_resp_free(&r4);
 
 	uint8_t wkey[32], rkey[32];
+	memcpy(c->shared_secret, shared, 32);
+	c->shared_secret_len = 32;
 	ap_hap_derive_control_keys(shared, 32, wkey, rkey);
 	airplay_conn_enable_encryption(c, wkey, rkey);
 	return true;
@@ -2925,4 +2937,146 @@ void airplay_build_rtcp_sync(bool first, uint32_t rtp_now_minus_lat, uint32_t rt
 	out[17] = (uint8_t)(rtp_next >> 16);
 	out[18] = (uint8_t)(rtp_next >> 8);
 	out[19] = (uint8_t)(rtp_next & 0xFF);
+}
+
+static bool dmap_append(uint8_t *buf, size_t cap, size_t *pos, const char tag[4], const void *val, size_t len) {
+	if (*pos + 8 + len > cap) {
+		return false;
+	}
+	memcpy(buf + *pos, tag, 4);
+	uint32_t l = (uint32_t)len;
+	buf[*pos + 4] = (uint8_t)(l >> 24);
+	buf[*pos + 5] = (uint8_t)(l >> 16);
+	buf[*pos + 6] = (uint8_t)(l >> 8);
+	buf[*pos + 7] = (uint8_t)(l & 0xFF);
+	*pos += 8;
+	if (len > 0 && val) {
+		memcpy(buf + *pos, val, len);
+		*pos += len;
+	}
+	return true;
+}
+
+size_t airplay_build_dmap_metadata(const char *title, const char *artist, const char *album, uint32_t duration_ms,
+								   uint8_t *out, size_t cap) {
+	if (!out || cap < 32) {
+		return 0;
+	}
+	// Reserve 8 bytes for outer `mlit` container header.
+	size_t pos = 8;
+	uint8_t mikd = 2; // music item
+	uint8_t asdk = 0;
+	if (!dmap_append(out, cap, &pos, "mikd", &mikd, 1)) {
+		return 0;
+	}
+	if (title && title[0]) {
+		if (!dmap_append(out, cap, &pos, "minm", title, strlen(title))) {
+			return 0;
+		}
+	}
+	if (artist && artist[0]) {
+		if (!dmap_append(out, cap, &pos, "asar", artist, strlen(artist))) {
+			return 0;
+		}
+	}
+	if (album && album[0]) {
+		if (!dmap_append(out, cap, &pos, "asal", album, strlen(album))) {
+			return 0;
+		}
+	}
+	if (!dmap_append(out, cap, &pos, "asdk", &asdk, 1)) {
+		return 0;
+	}
+	if (duration_ms > 0) {
+		uint8_t ms[4] = {
+			(uint8_t)(duration_ms >> 24),
+			(uint8_t)(duration_ms >> 16),
+			(uint8_t)(duration_ms >> 8),
+			(uint8_t)(duration_ms & 0xFF),
+		};
+		if (!dmap_append(out, cap, &pos, "astm", ms, 4)) {
+			return 0;
+		}
+	}
+
+	uint32_t inner = (uint32_t)(pos - 8);
+	memcpy(out, "mlit", 4);
+	out[4] = (uint8_t)(inner >> 24);
+	out[5] = (uint8_t)(inner >> 16);
+	out[6] = (uint8_t)(inner >> 8);
+	out[7] = (uint8_t)(inner & 0xFF);
+	return pos;
+}
+
+bool airplay_handle_incoming_event(airplay_conn_t *c, char *path_out, size_t path_cap, uint8_t **body_out,
+								   size_t *body_len_out) {
+	if (path_out && path_cap > 0) {
+		path_out[0] = '\0';
+	}
+	if (body_out) {
+		*body_out = NULL;
+	}
+	if (body_len_out) {
+		*body_len_out = 0;
+	}
+	if (!c || c->fd < 0) {
+		return false;
+	}
+	char line[512];
+	if (!conn_read_line(c, line, sizeof(line))) {
+		return false;
+	}
+	// Request line: "<METHOD> <PATH> <PROTO>"
+	char m[24] = "", p[256] = "";
+	if (sscanf(line, "%23s %255s", m, p) == 2 && path_out && path_cap > 0) {
+		snprintf(path_out, path_cap, "%.*s", (int)path_cap - 1, p);
+	}
+	long long clen = 0;
+	char cseq[32] = "";
+	for (;;) {
+		if (!conn_read_line(c, line, sizeof(line))) {
+			return false;
+		}
+		if (line[0] == '\0') {
+			break;
+		}
+		if (strncasecmp(line, "Content-Length:", 15) == 0) {
+			clen = strtoll(line + 15, NULL, 10);
+		} else if (strncasecmp(line, "CSeq:", 5) == 0) {
+			const char *v = line + 5;
+			while (*v == ' ' || *v == '\t') {
+				v++;
+			}
+			snprintf(cseq, sizeof(cseq), "%.*s", (int)sizeof(cseq) - 1, v);
+		}
+	}
+	uint8_t *body = NULL;
+	if (clen > 0 && clen < 262144) {
+		body = malloc((size_t)clen + 1);
+		if (!body) {
+			return false;
+		}
+		if (!conn_read_exact(c, body, (size_t)clen)) {
+			free(body);
+			return false;
+		}
+		body[clen] = '\0';
+	}
+	char ack[128];
+	int al;
+	if (cseq[0]) {
+		al = snprintf(ack, sizeof(ack), "RTSP/1.0 200 OK\r\nCSeq: %s\r\nContent-Length: 0\r\n\r\n", cseq);
+	} else {
+		al = snprintf(ack, sizeof(ack), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+	}
+	bool sent = (al > 0) && conn_send(c, (const uint8_t *)ack, (size_t)al);
+	if (body_out) {
+		*body_out = body;
+		if (body_len_out) {
+			*body_len_out = (size_t)(clen > 0 ? clen : 0);
+		}
+	} else {
+		free(body);
+	}
+	return sent;
 }

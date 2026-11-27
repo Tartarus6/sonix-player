@@ -4151,6 +4151,47 @@ static void update_progress(void) {
 		handle_track_finished();
 	}
 
+	// Handle remote-control actions sent back from a connected TV (DACP / AirPlay remote).
+	tvcast_remote_cmd_t rcmd = tvcast_take_remote_cmd();
+	if (rcmd != TVCAST_REMOTE_NONE) {
+		switch (rcmd) {
+		case TVCAST_REMOTE_PLAYPAUSE:
+			device_state_toggle_play_pause();
+			break;
+		case TVCAST_REMOTE_PLAY:
+			if (tvcast_get_playback_status() != AUDIO_STATUS_PLAYING) {
+				device_state_toggle_play_pause();
+			}
+			break;
+		case TVCAST_REMOTE_PAUSE:
+			if (tvcast_get_playback_status() == AUDIO_STATUS_PLAYING) {
+				device_state_toggle_play_pause();
+			}
+			break;
+		case TVCAST_REMOTE_STOP:
+			device_state_stop();
+			break;
+		case TVCAST_REMOTE_NEXT:
+			if (device_state_next(NULL, 0)) {
+				refresh_now_playing();
+			}
+			break;
+		case TVCAST_REMOTE_PREV:
+			if (device_state_prev(NULL, 0)) {
+				refresh_now_playing();
+			}
+			break;
+		case TVCAST_REMOTE_VOL_UP:
+			device_state_change_volume_percent(5);
+			break;
+		case TVCAST_REMOTE_VOL_DOWN:
+			device_state_change_volume_percent(-5);
+			break;
+		default:
+			break;
+		}
+	}
+
 	device_state_t state;
 	device_state_get(&state);
 

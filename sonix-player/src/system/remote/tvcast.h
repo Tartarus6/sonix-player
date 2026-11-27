@@ -89,4 +89,19 @@ audio_status_t tvcast_get_playback_status(void);
 void tvcast_get_progress(double *current_secs, double *total_secs);
 bool tvcast_take_completion(void);
 
+// Remote-control commands received back from the TV (e.g., Roku/Apple TV remote via DACP/AirPlay).
+typedef enum {
+	TVCAST_REMOTE_NONE = 0,
+	TVCAST_REMOTE_PLAYPAUSE,
+	TVCAST_REMOTE_PLAY,
+	TVCAST_REMOTE_PAUSE,
+	TVCAST_REMOTE_STOP,
+	TVCAST_REMOTE_NEXT,
+	TVCAST_REMOTE_PREV,
+	TVCAST_REMOTE_VOL_UP,
+	TVCAST_REMOTE_VOL_DOWN,
+} tvcast_remote_cmd_t;
+
+tvcast_remote_cmd_t tvcast_take_remote_cmd(void);
+
 #endif /* TVCAST_H */

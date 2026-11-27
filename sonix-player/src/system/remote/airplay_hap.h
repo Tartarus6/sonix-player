@@ -69,6 +69,9 @@ bool ap_srp_client_compute(const char *pin, const uint8_t *salt, size_t salt_len
 // (64-byte SRP K for transient pairing, or 32-byte X25519 shared secret for pair-verify).
 void ap_hap_derive_control_keys(const uint8_t *secret, size_t secret_len, uint8_t write_key[32], uint8_t read_key[32]);
 
+// Derive HAP Events-Write / Events-Read ChaCha20-Poly1305 keys for AirPlay 2 eventPort.
+void ap_hap_derive_event_keys(const uint8_t *secret, size_t secret_len, uint8_t write_key[32], uint8_t read_key[32]);
+
 // Persistent HAP pairing credentials for a paired AirPlay 2 TV.
 typedef struct {
 	char client_id[40];       // UUID string identifying this HiBy client
@@ -88,6 +91,8 @@ typedef struct {
 	uint8_t read_key[32];
 	uint64_t write_ctr;
 	uint64_t read_ctr;
+	uint8_t shared_secret[64];
+	size_t shared_secret_len;
 	char host[64]; // "<ip>:<port>" for HTTP/1.1 Host header
 	char session_id[40];
 	uint32_t rtsp_cseq;
@@ -142,6 +147,15 @@ size_t airplay_build_rtp_packet(const uint8_t shk[32], uint16_t seq, uint32_t rt
 
 // Build a 20-byte AirPlay/RAOP RTCP Sync UDP packet.
 void airplay_build_rtcp_sync(bool first, uint32_t rtp_now_minus_lat, uint32_t rtp_next, uint8_t out[20]);
+
+// Build DAAP/DMAP `mlit` binary metadata payload for SET_PARAMETER application/x-dmap-tagged.
+size_t airplay_build_dmap_metadata(const char *title, const char *artist, const char *album, uint32_t duration_ms,
+								   uint8_t *out, size_t cap);
+
+// Read an incoming server-initiated HTTP/RTSP request on an encrypted/plain event channel
+// and reply with 200 OK. Caller frees *body_out if non-NULL.
+bool airplay_handle_incoming_event(airplay_conn_t *c, char *path_out, size_t path_cap, uint8_t **body_out,
+								   size_t *body_len_out);
 
 // Upgrade a connection into a PTTH/1.0 reverse event channel (POST /reverse -> 101),
 // and drain/ACK any event POST pushed by the TV on it.

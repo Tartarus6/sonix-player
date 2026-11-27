@@ -240,6 +240,18 @@ static void test_airplay2_rtsp_and_rtp(void) {
 	uint8_t sync[20];
 	airplay_build_rtcp_sync(true, 11025, 22050, sync);
 	check(sync[0] == 0x90 && sync[1] == 0xD4 && sync[3] == 0x07, "RTCP Sync packet header ok");
+
+	// DMAP mlit metadata builder + Events-Salt key derivation
+	uint8_t dmap[256];
+	size_t dlen = airplay_build_dmap_metadata("Bohemian Rhapsody", "Queen", "A Night at the Opera", 354000, dmap,
+											  sizeof(dmap));
+	check(dlen > 40 && memcmp(dmap, "mlit", 4) == 0, "DMAP mlit outer tag valid");
+	uint32_t mlit_inner = ((uint32_t)dmap[4] << 24) | ((uint32_t)dmap[5] << 16) | ((uint32_t)dmap[6] << 8) | dmap[7];
+	check(mlit_inner == dlen - 8, "DMAP mlit length matches payload");
+
+	uint8_t ewk[32], erk[32];
+	ap_hap_derive_event_keys(shk, 32, ewk, erk);
+	check(memcmp(ewk, erk, 32) != 0, "Events-Salt write and read keys differ");
 }
 
 int main(void) {

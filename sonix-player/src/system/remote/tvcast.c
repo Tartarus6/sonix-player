@@ -330,6 +330,16 @@ static bool cmd_volume;
 static int cmd_volume_val;
 static bool cmd_pin_ready;
 static char cmd_pin[32];
+static tvcast_remote_cmd_t pending_remote_cmd = TVCAST_REMOTE_NONE;
+
+static void tvcast_post_remote_cmd(tvcast_remote_cmd_t cmd) {
+	if (cmd == TVCAST_REMOTE_NONE) {
+		return;
+	}
+	pthread_mutex_lock(&state_lock);
+	pending_remote_cmd = cmd;
+	pthread_mutex_unlock(&state_lock);
+}
 
 static void wake_session(void) {
 	if (wake_pipe[1] >= 0) {
@@ -382,6 +392,32 @@ static void *http_client_main(void *arg) {
 	bool is_get = strcasecmp(method, "GET") == 0;
 	if (!is_head && !is_get) {
 		const char *resp = "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n";
+		send_all_fd(fd, resp, strlen(resp));
+		goto done;
+	}
+
+	// DACP remote control commands sent from TV remote (Roku / Apple TV / AirPlay).
+	if (strncmp(uri, "/ctrl-int/1/", 12) == 0) {
+		const char *cmd = uri + 12;
+		if (strncmp(cmd, "playpause", 9) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_PLAYPAUSE);
+		} else if (strncmp(cmd, "playresume", 10) == 0 || strncmp(cmd, "play", 4) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_PLAY);
+		} else if (strncmp(cmd, "pause", 5) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_PAUSE);
+		} else if (strncmp(cmd, "stop", 4) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_STOP);
+		} else if (strncmp(cmd, "nextitem", 8) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_NEXT);
+		} else if (strncmp(cmd, "previtem", 8) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_PREV);
+		} else if (strncmp(cmd, "volumeup", 8) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_VOL_UP);
+		} else if (strncmp(cmd, "volumedown", 10) == 0) {
+			tvcast_post_remote_cmd(TVCAST_REMOTE_VOL_DOWN);
+		}
+		fprintf(stderr, "tvcast-dacp: received %s\n", uri);
+		const char *resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 		send_all_fd(fd, resp, strlen(resp));
 		goto done;
 	}
@@ -2693,6 +2729,263 @@ static void airplay2_send_flush(airplay_conn_t *conn, const char *rtsp_uri, uint
 	airplay_rtsp_request(conn, "FLUSH", rtsp_uri, NULL, hdr, NULL, 0, NULL);
 }
 
+static void airplay2_send_progress(airplay_conn_t *conn, const char *rtsp_uri, uint32_t rtp_ts, double pos_sec,
+								   double dur_sec) {
+	if (dur_sec <= 0.1) {
+		return;
+	}
+	if (pos_sec < 0.0) {
+		pos_sec = 0.0;
+	}
+	if (pos_sec > dur_sec) {
+		pos_sec = dur_sec;
+	}
+	uint32_t pos_samples = (uint32_t)(pos_sec * 44100.0);
+	uint32_t dur_samples = (uint32_t)(dur_sec * 44100.0);
+	uint32_t rtp_start = rtp_ts - pos_samples;
+	uint32_t rtp_end = rtp_start + dur_samples;
+
+	char hdr[96], body[96];
+	snprintf(hdr, sizeof(hdr), "RTP-Info: rtptime=%u\r\n", (unsigned)rtp_ts);
+	int bl = snprintf(body, sizeof(body), "progress: %u/%u/%u\r\n", (unsigned)rtp_start, (unsigned)rtp_ts,
+					  (unsigned)rtp_end);
+	if (bl > 0) {
+		airplay_rtsp_request(conn, "SET_PARAMETER", rtsp_uri, "text/parameters", hdr, (const uint8_t *)body,
+							 (size_t)bl, NULL);
+	}
+}
+
+static void airplay2_send_now_playing(airplay_conn_t *conn, const char *rtsp_uri, const char *filepath,
+									  const song_metadata_t *meta, uint32_t rtp_ts, double pos_sec, double dur_sec) {
+	char hdr[96];
+	snprintf(hdr, sizeof(hdr), "RTP-Info: rtptime=%u\r\n", (unsigned)rtp_ts);
+
+	// Derive a friendly fallback title from the filename if tags are absent.
+	char fallback_title[128] = "Track";
+	if (filepath && filepath[0]) {
+		const char *base = strrchr(filepath, '/');
+		base = base ? base + 1 : filepath;
+		snprintf(fallback_title, sizeof(fallback_title), "%.*s", (int)sizeof(fallback_title) - 1, base);
+		char *dot = strrchr(fallback_title, '.');
+		if (dot && dot > fallback_title) {
+			*dot = '\0';
+		}
+	}
+	const char *title = (meta && meta->title[0]) ? meta->title : fallback_title;
+	const char *artist = (meta && meta->artist[0]) ? meta->artist : "";
+	const char *album = (meta && meta->album[0]) ? meta->album : "";
+	uint32_t dur_ms = dur_sec > 0.0 ? (uint32_t)(dur_sec * 1000.0) : 0;
+
+	// 1. DMAP metadata (title, artist, album, duration).
+	uint8_t dmap[1024];
+	size_t dlen = airplay_build_dmap_metadata(title, artist, album, dur_ms, dmap, sizeof(dmap));
+	if (dlen > 0) {
+		airplay_http_resp_t rm;
+		if (airplay_rtsp_request(conn, "SET_PARAMETER", rtsp_uri, "application/x-dmap-tagged", hdr, dmap, dlen, &rm)) {
+			fprintf(stderr, "tvcast-ap2: SET_PARAMETER dmap -> %d (%s - %s)\n", rm.status, artist, title);
+			airplay_resp_free(&rm);
+		}
+	}
+
+	// 2. Embedded / folder album artwork (JPEG / PNG, or image/none to clear).
+	albumart_t art;
+	memset(&art, 0, sizeof(art));
+	if (filepath && filepath[0] && albumart_load_for_file(filepath, &art) && art.data && art.size > 0 &&
+		art.size <= 1048576) {
+		const char *ctype = "image/jpeg";
+		if (art.size >= 4 && art.data[0] == 0x89 && art.data[1] == 'P' && art.data[2] == 'N' && art.data[3] == 'G') {
+			ctype = "image/png";
+		}
+		airplay_http_resp_t ra;
+		if (airplay_rtsp_request(conn, "SET_PARAMETER", rtsp_uri, ctype, hdr, art.data, art.size, &ra)) {
+			fprintf(stderr, "tvcast-ap2: SET_PARAMETER %s (%zu bytes) -> %d\n", ctype, art.size, ra.status);
+			airplay_resp_free(&ra);
+		}
+	} else {
+		airplay_rtsp_request(conn, "SET_PARAMETER", rtsp_uri, "image/none", hdr, NULL, 0, NULL);
+	}
+	albumart_free(&art);
+
+	// 3. Playback timeline / progress bar.
+	airplay2_send_progress(conn, rtsp_uri, rtp_ts, pos_sec, dur_sec);
+}
+
+// --- Lightweight mDNS DACP responder (iTunes_Ctrl_<DACP-ID>._dacp._tcp.local) ---
+
+static size_t dns_put_labels(uint8_t *dst, size_t cap, size_t pos, const char *name) {
+	const char *p = name;
+	while (*p) {
+		const char *dot = strchr(p, '.');
+		size_t len = dot ? (size_t)(dot - p) : strlen(p);
+		if (len == 0 || len > 63 || pos + 1 + len >= cap) {
+			return 0;
+		}
+		dst[pos++] = (uint8_t)len;
+		memcpy(dst + pos, p, len);
+		pos += len;
+		p = dot ? dot + 1 : p + len;
+	}
+	if (pos >= cap) {
+		return 0;
+	}
+	dst[pos++] = 0;
+	return pos;
+}
+
+static size_t dns_put_rr(uint8_t *dst, size_t cap, size_t pos, const char *name, uint16_t type, uint16_t cls,
+						 uint32_t ttl, const uint8_t *rdata, uint16_t rdlen) {
+	pos = dns_put_labels(dst, cap, pos, name);
+	if (pos == 0 || pos + 10 + rdlen > cap) {
+		return 0;
+	}
+	dst[pos++] = (uint8_t)(type >> 8);
+	dst[pos++] = (uint8_t)(type & 0xFF);
+	dst[pos++] = (uint8_t)(cls >> 8);
+	dst[pos++] = (uint8_t)(cls & 0xFF);
+	dst[pos++] = (uint8_t)(ttl >> 24);
+	dst[pos++] = (uint8_t)(ttl >> 16);
+	dst[pos++] = (uint8_t)(ttl >> 8);
+	dst[pos++] = (uint8_t)(ttl & 0xFF);
+	dst[pos++] = (uint8_t)(rdlen >> 8);
+	dst[pos++] = (uint8_t)(rdlen & 0xFF);
+	memcpy(dst + pos, rdata, rdlen);
+	return pos + rdlen;
+}
+
+static void dacp_mdns_send_announce(int fd, const char *dacp_id, const char *ip_str, uint16_t port) {
+	if (fd < 0 || !dacp_id || !dacp_id[0] || !ip_str || !ip_str[0] || port == 0) {
+		return;
+	}
+	struct in_addr ip4;
+	if (inet_pton(AF_INET, ip_str, &ip4) != 1) {
+		return;
+	}
+	char inst[96], host[64];
+	snprintf(inst, sizeof(inst), "iTunes_Ctrl_%.16s._dacp._tcp.local", dacp_id);
+	snprintf(host, sizeof(host), "hiby-%.8s.local", dacp_id);
+
+	uint8_t pkt[512];
+	memset(pkt, 0, 12);
+	pkt[2] = 0x84; // QR=1, AA=1 (authoritative mDNS response)
+	pkt[7] = 4;    // ANCOUNT = 4 (PTR, SRV, TXT, A)
+	size_t pos = 12;
+
+	// 1. PTR: _dacp._tcp.local -> iTunes_Ctrl_<DACP-ID>._dacp._tcp.local
+	uint8_t ptr_rd[128];
+	size_t ptr_len = dns_put_labels(ptr_rd, sizeof(ptr_rd), 0, inst);
+	if (ptr_len == 0) {
+		return;
+	}
+	pos = dns_put_rr(pkt, sizeof(pkt), pos, "_dacp._tcp.local", 12, 0x0001, 120, ptr_rd, (uint16_t)ptr_len);
+	if (pos == 0) {
+		return;
+	}
+
+	// 2. SRV: inst -> host:port
+	uint8_t srv_rd[128];
+	memset(srv_rd, 0, 6);
+	srv_rd[4] = (uint8_t)(port >> 8);
+	srv_rd[5] = (uint8_t)(port & 0xFF);
+	size_t srv_len = dns_put_labels(srv_rd, sizeof(srv_rd), 6, host);
+	if (srv_len == 0) {
+		return;
+	}
+	pos = dns_put_rr(pkt, sizeof(pkt), pos, inst, 33, 0x8001, 120, srv_rd, (uint16_t)srv_len);
+	if (pos == 0) {
+		return;
+	}
+
+	// 3. TXT: txtvers=1, Ver=131075, DbId=<DACP-ID>, OSsi=0x1F5
+	uint8_t txt_rd[96];
+	size_t tpos = 0;
+	char dbid[32];
+	snprintf(dbid, sizeof(dbid), "DbId=%.16s", dacp_id);
+	const char *kvs[] = {"txtvers=1", "Ver=131075", dbid, "OSsi=0x1F5"};
+	for (int i = 0; i < 4; i++) {
+		size_t l = strlen(kvs[i]);
+		if (tpos + 1 + l < sizeof(txt_rd)) {
+			txt_rd[tpos++] = (uint8_t)l;
+			memcpy(txt_rd + tpos, kvs[i], l);
+			tpos += l;
+		}
+	}
+	pos = dns_put_rr(pkt, sizeof(pkt), pos, inst, 16, 0x8001, 120, txt_rd, (uint16_t)tpos);
+	if (pos == 0) {
+		return;
+	}
+
+	// 4. A: host -> ip4
+	pos = dns_put_rr(pkt, sizeof(pkt), pos, host, 1, 0x8001, 120, (const uint8_t *)&ip4.s_addr, 4);
+	if (pos == 0) {
+		return;
+	}
+
+	struct sockaddr_in dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.sin_family = AF_INET;
+	dst.sin_port = htons(5353);
+	inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
+	sendto(fd, pkt, pos, 0, (struct sockaddr *)&dst, sizeof(dst));
+}
+
+static int dacp_mdns_open(const char *ip_str) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		return -1;
+	}
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+	struct sockaddr_in bind_addr;
+	memset(&bind_addr, 0, sizeof(bind_addr));
+	bind_addr.sin_family = AF_INET;
+	bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	bind_addr.sin_port = htons(5353);
+	if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) == 0) {
+		struct ip_mreq mreq;
+		memset(&mreq, 0, sizeof(mreq));
+		inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
+		if (ip_str && ip_str[0]) {
+			inet_pton(AF_INET, ip_str, &mreq.imr_interface);
+		}
+		setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+	}
+	unsigned char ttl = 255;
+	setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+	if (ip_str && ip_str[0]) {
+		struct in_addr iface;
+		if (inet_pton(AF_INET, ip_str, &iface) == 1) {
+			setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof(iface));
+		}
+	}
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl >= 0) {
+		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	}
+	return fd;
+}
+
+static void airplay2_parse_event_cmd(const uint8_t *body, size_t len) {
+	if (!body || len == 0) {
+		return;
+	}
+	if (memmem(body, len, "togglePlayPause", 15) || memmem(body, len, "playpause", 9)) {
+		tvcast_post_remote_cmd(TVCAST_REMOTE_PLAYPAUSE);
+	} else if (memmem(body, len, "nextTrack", 9) || memmem(body, len, "nextitem", 8)) {
+		tvcast_post_remote_cmd(TVCAST_REMOTE_NEXT);
+	} else if (memmem(body, len, "previousTrack", 13) || memmem(body, len, "previtem", 8)) {
+		tvcast_post_remote_cmd(TVCAST_REMOTE_PREV);
+	} else if (memmem(body, len, "pause", 5)) {
+		tvcast_post_remote_cmd(TVCAST_REMOTE_PAUSE);
+	} else if (memmem(body, len, "play", 4)) {
+		tvcast_post_remote_cmd(TVCAST_REMOTE_PLAY);
+	} else if (memmem(body, len, "stop", 4)) {
+		tvcast_post_remote_cmd(TVCAST_REMOTE_STOP);
+	}
+}
+
 static void handle_ntp_timing_req(int tfd) {
 	uint8_t req[64];
 	struct sockaddr_in peer;
@@ -2737,10 +3030,14 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 	int ctrl_fd = udp_bind_ephemeral(&local_ctrl_port);
 	int timing_fd = udp_bind_ephemeral(&local_timing_port);
 	int data_fd = socket(AF_INET, SOCK_DGRAM, 0);
-	int event_fd = -1;
+	int dacp_mdns_fd = dacp_mdns_open(local_ip);
+	airplay_conn_t event_conn;
+	memset(&event_conn, 0, sizeof(event_conn));
+	event_conn.fd = -1;
 	ap2_retx_pkt_t *retx_ring = NULL;
 	ap_pcm_src_t pcm;
 	memset(&pcm, 0, sizeof(pcm));
+	double cur_dur = 0.0;
 
 	if (ctrl_fd < 0 || timing_fd < 0 || data_fd < 0) {
 		pthread_mutex_lock(&state_lock);
@@ -2802,14 +3099,22 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 			(unsigned)p1.timing_port);
 
 	if (p1.event_port > 0) {
-		event_fd = tcp_connect_timeout(dev->ip, p1.event_port, 2000);
-		if (event_fd >= 0) {
-			int fl = fcntl(event_fd, F_GETFL, 0);
-			if (fl >= 0) {
-				fcntl(event_fd, F_SETFL, fl | O_NONBLOCK);
+		int efd = tcp_connect_timeout(dev->ip, p1.event_port, 2000);
+		if (efd >= 0) {
+			struct timeval etv = {.tv_sec = 2, .tv_usec = 0};
+			setsockopt(efd, SOL_SOCKET, SO_RCVTIMEO, &etv, sizeof(etv));
+			setsockopt(efd, SOL_SOCKET, SO_SNDTIMEO, &etv, sizeof(etv));
+			airplay_conn_init(&event_conn, efd, dev->ip, p1.event_port, session_id);
+			if (conn->encrypted && conn->shared_secret_len > 0) {
+				uint8_t ev_wk[32], ev_rk[32];
+				ap_hap_derive_event_keys(conn->shared_secret, conn->shared_secret_len, ev_wk, ev_rk);
+				airplay_conn_enable_encryption(&event_conn, ev_wk, ev_rk);
 			}
 		}
 	}
+
+	// Announce our DACP remote server so the TV remote (Play/Pause/Next/Prev) can control HiBy.
+	dacp_mdns_send_announce(dacp_mdns_fd, conn->dacp_id, local_ip, http_port);
 
 	// SETUP Phase 2: negotiate realtime ALAC audio stream (type=96, ct=2, audioFormat=0x40000, shk).
 	uint8_t shk[32];
@@ -2924,19 +3229,25 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 				first_pkt = true;
 				pkts_since_sync = 0;
 				next_pkt_ns = now_ns();
-				double dur = pcm.total_frames > 0 && pcm.src_rate > 0
-								 ? (double)pcm.total_frames / (double)pcm.src_rate
-								 : 0.0;
+				cur_dur = pcm.total_frames > 0 && pcm.src_rate > 0
+							  ? (double)pcm.total_frames / (double)pcm.src_rate
+							  : 0.0;
+				double start_p = c.load_pos > 0 ? c.load_pos : 0.0;
 				pthread_mutex_lock(&state_lock);
 				sess_error[0] = '\0';
 				pb_status = c.load_paused ? AUDIO_STATUS_PAUSED : AUDIO_STATUS_PLAYING;
-				pb_pos = c.load_pos > 0 ? c.load_pos : 0.0;
-				pb_dur = dur;
+				pb_pos = start_p;
+				pb_dur = cur_dur;
 				pb_pos_ts = now_ms();
 				pb_completed = false;
 				pthread_mutex_unlock(&state_lock);
+
+				// Push title, artist, album, cover art, and timeline bar to the TV screen.
+				airplay2_send_now_playing(conn, rtsp_uri, c.load_path, &c.load_meta, rtp_ts, start_p, cur_dur);
+				dacp_mdns_send_announce(dacp_mdns_fd, conn->dacp_id, local_ip, http_port);
 			} else {
 				playing = false;
+				cur_dur = 0.0;
 				pthread_mutex_lock(&state_lock);
 				snprintf(sess_error, sizeof(sess_error), "%s", tr("tvcast_unsupported_format"));
 				pb_status = AUDIO_STATUS_STOPPED;
@@ -2956,6 +3267,8 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 				first_pkt = true;
 				pkts_since_sync = 0;
 				next_pkt_ns = now_ns();
+				double p = pcm.src_rate > 0 ? (double)pcm.read_frames / (double)pcm.src_rate : 0.0;
+				airplay2_send_progress(conn, rtsp_uri, rtp_ts, p, cur_dur);
 			}
 		}
 		if (c.do_stop) {
@@ -2963,6 +3276,7 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 				airplay2_send_flush(conn, rtsp_uri, seq, rtp_ts);
 			}
 			playing = false;
+			cur_dur = 0.0;
 			ap_pcm_close(&pcm);
 		}
 		if (c.do_seek && pcm.open) {
@@ -2971,6 +3285,7 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 			first_pkt = true;
 			pkts_since_sync = 0;
 			next_pkt_ns = now_ns();
+			airplay2_send_progress(conn, rtsp_uri, rtp_ts, c.seek_pos, cur_dur);
 		}
 		if (c.do_vol) {
 			airplay2_send_volume(conn, rtsp_uri, c.vol_val);
@@ -3062,7 +3377,7 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 			}
 		}
 
-		struct pollfd pfds[4];
+		struct pollfd pfds[5];
 		int nfds = 0;
 		pfds[nfds++] = (struct pollfd){.fd = wake_pipe[0], .events = POLLIN};
 		int ci = nfds;
@@ -3070,9 +3385,14 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 		int ti = nfds;
 		pfds[nfds++] = (struct pollfd){.fd = timing_fd, .events = POLLIN};
 		int ei = -1;
-		if (event_fd >= 0) {
+		if (event_conn.fd >= 0) {
 			ei = nfds;
-			pfds[nfds++] = (struct pollfd){.fd = event_fd, .events = POLLIN};
+			pfds[nfds++] = (struct pollfd){.fd = event_conn.fd, .events = POLLIN};
+		}
+		int mi = -1;
+		if (dacp_mdns_fd >= 0) {
+			mi = nfds;
+			pfds[nfds++] = (struct pollfd){.fd = dacp_mdns_fd, .events = POLLIN};
 		}
 
 		if (poll(pfds, (nfds_t)nfds, wait_ms) > 0) {
@@ -3110,11 +3430,28 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 				handle_ntp_timing_req(timing_fd);
 			}
 			if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
-				uint8_t drain[512];
-				ssize_t n = recv(event_fd, drain, sizeof(drain), 0);
-				if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-					close(event_fd);
-					event_fd = -1;
+				char epath[128] = "";
+				uint8_t *ebody = NULL;
+				size_t elen = 0;
+				if (airplay_handle_incoming_event(&event_conn, epath, sizeof(epath), &ebody, &elen)) {
+					fprintf(stderr, "tvcast-ap2: event %s (%zu bytes)\n", epath, elen);
+					if (ebody && elen > 0) {
+						airplay2_parse_event_cmd(ebody, elen);
+					}
+					free(ebody);
+				} else {
+					free(ebody);
+					close(event_conn.fd);
+					event_conn.fd = -1;
+				}
+			}
+			if (mi >= 0 && (pfds[mi].revents & POLLIN)) {
+				uint8_t qbuf[1024];
+				ssize_t n = recv(dacp_mdns_fd, qbuf, sizeof(qbuf), 0);
+				// If a device queries for _dacp._tcp or our iTunes_Ctrl_<DACP-ID>, reply immediately.
+				if (n > 12 && (qbuf[2] & 0x80) == 0 &&
+					(memmem(qbuf, (size_t)n, "_dacp", 5) || memmem(qbuf, (size_t)n, "iTunes_Ctrl_", 12))) {
+					dacp_mdns_send_announce(dacp_mdns_fd, conn->dacp_id, local_ip, http_port);
 				}
 			}
 		}
@@ -3123,8 +3460,11 @@ static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t 
 cleanup:
 	ap_pcm_close(&pcm);
 	free(retx_ring);
-	if (event_fd >= 0) {
-		close(event_fd);
+	if (dacp_mdns_fd >= 0) {
+		close(dacp_mdns_fd);
+	}
+	if (event_conn.fd >= 0) {
+		close(event_conn.fd);
 	}
 	if (ctrl_fd >= 0) {
 		close(ctrl_fd);
@@ -3739,6 +4079,14 @@ bool tvcast_take_completion(void) {
 	pthread_mutex_lock(&state_lock);
 	bool c = pb_completed;
 	pb_completed = false;
+	pthread_mutex_unlock(&state_lock);
+	return c;
+}
+
+tvcast_remote_cmd_t tvcast_take_remote_cmd(void) {
+	pthread_mutex_lock(&state_lock);
+	tvcast_remote_cmd_t c = pending_remote_cmd;
+	pending_remote_cmd = TVCAST_REMOTE_NONE;
 	pthread_mutex_unlock(&state_lock);
 	return c;
 }
