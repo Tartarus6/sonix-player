@@ -161,7 +161,14 @@ static lv_obj_t *status_row;
 static lv_obj_t *status_spin;
 static lv_obj_t *status_label;
 static lv_obj_t *list_box;
+static lv_obj_t *pin_box;
+static lv_obj_t *pin_prompt_lbl;
+static lv_obj_t *pin_digits[4];
+static lv_obj_t *pin_ok_btn;
 static lv_timer_t *poll_timer;
+
+static char pin_buf[8];
+static int pin_len;
 
 static tvcast_device_t shown_devs[TVCAST_MAX_DEVICES];
 static int shown_count;
@@ -171,6 +178,61 @@ static bool last_scanning;
 static char last_err[160];
 
 static void picker_rebuild_list(void);
+
+static void pin_update_display(void) {
+	if (!pin_box) {
+		return;
+	}
+	for (int i = 0; i < 4; i++) {
+		char s[2] = {i < pin_len ? pin_buf[i] : '-', '\0'};
+		lv_label_set_text(lv_obj_get_child(pin_digits[i], 0), s);
+		bool filled = i < pin_len;
+		lv_obj_set_style_border_color(pin_digits[i], filled ? theme()->accent : theme()->text_secondary, 0);
+		lv_obj_set_style_border_opa(pin_digits[i], filled ? LV_OPA_COVER : LV_OPA_30, 0);
+		lv_obj_set_style_text_color(lv_obj_get_child(pin_digits[i], 0),
+									filled ? theme()->text_primary : theme()->text_secondary, 0);
+	}
+	if (pin_ok_btn) {
+		lv_obj_set_style_bg_color(pin_ok_btn, pin_len >= 4 ? theme()->accent : theme()->surface, 0);
+		lv_obj_set_style_text_color(lv_obj_get_child(pin_ok_btn, 0),
+									pin_len >= 4 ? lv_color_white() : theme()->text_secondary, 0);
+	}
+}
+
+static void pin_digit_cb(lv_event_t *e) {
+	int digit = (int)(intptr_t)lv_event_get_user_data(e);
+	if (digit >= 0 && digit <= 9) {
+		if (pin_len < 4) {
+			pin_buf[pin_len++] = (char)('0' + digit);
+			pin_buf[pin_len] = '\0';
+			pin_update_display();
+		}
+	} else if (digit == -1) { // Backspace
+		if (pin_len > 0) {
+			pin_buf[--pin_len] = '\0';
+			pin_update_display();
+		}
+	} else if (digit == -2) { // Submit
+		if (pin_len >= 4) {
+			char code[8];
+			snprintf(code, sizeof(code), "%s", pin_buf);
+			pin_len = 0;
+			pin_buf[0] = '\0';
+			pin_update_display();
+			tvcast_submit_pin(code);
+			picker_rebuild_list();
+		}
+	}
+}
+
+static void pin_cancel_cb(lv_event_t *e) {
+	(void)e;
+	pin_len = 0;
+	pin_buf[0] = '\0';
+	device_state_tvcast_disconnect();
+	player_refresh_now_playing();
+	picker_rebuild_list();
+}
 
 static void close_btn_cb(lv_event_t *e) {
 	(void)e;
@@ -265,6 +327,24 @@ static void picker_rebuild_list(void) {
 		lv_obj_set_hidden(status_row, true);
 	}
 
+	// Toggle between PIN entry keypad and device list.
+	bool need_pin = (st == TVCAST_STATE_PIN_REQUIRED);
+	if (pin_box) {
+		lv_obj_set_hidden(pin_box, !need_pin);
+		lv_obj_set_hidden(list_box, need_pin);
+		if (need_pin) {
+			if (pin_prompt_lbl) {
+				if (active_name[0]) {
+					lv_label_set_text_fmt(pin_prompt_lbl, "%s (%s)", tr("tvcast_pin_prompt"), active_name);
+				} else {
+					lv_label_set_text(pin_prompt_lbl, tr("tvcast_pin_prompt"));
+				}
+			}
+			pin_update_display();
+			return;
+		}
+	}
+
 	// Row 0: This device (local audio).
 	bool is_local = (st == TVCAST_STATE_IDLE);
 	lv_obj_t *lrow = make_row(list_box, is_local, local_row_cb, NULL);
@@ -325,9 +405,12 @@ static void picker_rebuild_list(void) {
 		lv_obj_set_height(sub, lv_font_get_line_height(&font_ui_16));
 		lv_obj_set_style_text_font(sub, &font_ui_16, 0);
 		lv_obj_set_style_text_color(sub, theme()->text_secondary, 0);
-		const char *proto_name = d->proto == TVCAST_PROTO_CAST ? "Google Cast" : "DLNA";
+		const char *proto_name =
+			d->proto == TVCAST_PROTO_CAST ? "Google Cast" : (d->proto == TVCAST_PROTO_AIRPLAY ? "AirPlay" : "DLNA");
 		if (sel && st == TVCAST_STATE_CONNECTING) {
 			lv_label_set_text_fmt(sub, "%s  \xE2\x80\xA2  %s", proto_name, tr("tvcast_connecting"));
+		} else if (sel && st == TVCAST_STATE_PIN_REQUIRED) {
+			lv_label_set_text_fmt(sub, "%s  \xE2\x80\xA2  %s", proto_name, tr("tvcast_pin_required"));
 		} else if (sel && st == TVCAST_STATE_CONNECTED) {
 			lv_label_set_text_fmt(sub, "%s  \xE2\x80\xA2  %s", proto_name, tr("tvcast_connected"));
 		} else {
@@ -502,6 +585,110 @@ static void build_modal(void) {
 	lv_obj_set_scroll_dir(list_box, LV_DIR_VER);
 	lv_obj_set_scrollbar_mode(list_box, LV_SCROLLBAR_MODE_OFF);
 
+	// Inline 4-digit PIN entry panel for AirPlay receivers that require a code.
+	pin_box = lv_obj_create(card);
+	lv_obj_remove_style_all(pin_box);
+	lv_obj_set_width(pin_box, lv_pct(100));
+	lv_obj_set_height(pin_box, LV_SIZE_CONTENT);
+	lv_obj_set_flex_flow(pin_box, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(pin_box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_row(pin_box, 12, 0);
+	lv_obj_set_scrollable(pin_box, false);
+	lv_obj_set_hidden(pin_box, true);
+
+	pin_prompt_lbl = lv_label_create(pin_box);
+	lv_label_set_long_mode(pin_prompt_lbl, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(pin_prompt_lbl, lv_pct(100));
+	lv_obj_set_style_text_align(pin_prompt_lbl, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_set_style_text_font(pin_prompt_lbl, &font_ui_16, 0);
+	lv_obj_set_style_text_color(pin_prompt_lbl, theme()->text_secondary, 0);
+	lv_label_set_text(pin_prompt_lbl, tr("tvcast_pin_prompt"));
+
+	lv_obj_t *drow = lv_obj_create(pin_box);
+	lv_obj_remove_style_all(drow);
+	lv_obj_set_size(drow, LV_SIZE_CONTENT, 52);
+	lv_obj_set_flex_flow(drow, LV_FLEX_FLOW_ROW);
+	lv_obj_set_style_pad_column(drow, 12, 0);
+	lv_obj_set_scrollable(drow, false);
+	for (int i = 0; i < 4; i++) {
+		pin_digits[i] = lv_obj_create(drow);
+		lv_obj_remove_style_all(pin_digits[i]);
+		lv_obj_set_size(pin_digits[i], 50, 50);
+		lv_obj_set_style_radius(pin_digits[i], 12, 0);
+		lv_obj_set_style_bg_color(pin_digits[i], theme()->surface, 0);
+		lv_obj_set_style_bg_opa(pin_digits[i], LV_OPA_COVER, 0);
+		lv_obj_set_style_border_width(pin_digits[i], 2, 0);
+		lv_obj_set_style_border_color(pin_digits[i], theme()->text_secondary, 0);
+		lv_obj_set_style_border_opa(pin_digits[i], LV_OPA_30, 0);
+		lv_obj_set_scrollable(pin_digits[i], false);
+		lv_obj_t *dl = lv_label_create(pin_digits[i]);
+		lv_obj_set_style_text_font(dl, &font_ui_22_bold, 0);
+		lv_obj_set_style_text_color(dl, theme()->text_secondary, 0);
+		lv_label_set_text(dl, "-");
+		lv_obj_center(dl);
+	}
+
+	static const char *const PAD_LABELS[4][3] = {
+		{"1", "2", "3"},
+		{"4", "5", "6"},
+		{"7", "8", "9"},
+		{"\xE2\x8C\xAB", "0", "OK"},
+	};
+	static const int PAD_VALS[4][3] = {
+		{1, 2, 3},
+		{4, 5, 6},
+		{7, 8, 9},
+		{-1, 0, -2},
+	};
+	for (int r = 0; r < 4; r++) {
+		lv_obj_t *krow = lv_obj_create(pin_box);
+		lv_obj_remove_style_all(krow);
+		lv_obj_set_size(krow, lv_pct(100), 46);
+		lv_obj_set_flex_flow(krow, LV_FLEX_FLOW_ROW);
+		lv_obj_set_style_pad_column(krow, 8, 0);
+		lv_obj_set_scrollable(krow, false);
+		for (int c = 0; c < 3; c++) {
+			lv_obj_t *kb = lv_button_create(krow);
+			lv_obj_remove_style_all(kb);
+			lv_obj_set_flex_grow(kb, 1);
+			lv_obj_set_height(kb, 46);
+			lv_obj_set_style_radius(kb, 12, 0);
+			lv_obj_set_style_bg_color(kb, theme()->surface, 0);
+			lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, 0);
+			lv_obj_add_style(kb, &theme_style_card_pressed, LV_STATE_PRESSED);
+			lv_obj_add_event_cb(kb, pin_digit_cb, LV_EVENT_CLICKED, (void *)(intptr_t)PAD_VALS[r][c]);
+			if (PAD_VALS[r][c] == -1) {
+				lv_obj_t *ki = lv_image_create(kb);
+				lv_image_set_src(ki, &icon_delete);
+				lv_obj_add_style(ki, &theme_style_icon, 0);
+				lv_obj_center(ki);
+			} else {
+				lv_obj_t *kl = lv_label_create(kb);
+				lv_obj_set_style_text_font(kl, &font_ui_20_bold, 0);
+				lv_obj_set_style_text_color(kl, theme()->text_primary, 0);
+				lv_label_set_text(kl, PAD_LABELS[r][c]);
+				lv_obj_center(kl);
+			}
+			if (PAD_VALS[r][c] == -2) {
+				pin_ok_btn = kb;
+			}
+		}
+	}
+
+	lv_obj_t *can_btn = lv_button_create(pin_box);
+	lv_obj_remove_style_all(can_btn);
+	lv_obj_set_size(can_btn, lv_pct(100), 38);
+	lv_obj_set_style_radius(can_btn, 10, 0);
+	lv_obj_set_style_bg_opa(can_btn, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_bg_opa(can_btn, LV_OPA_10, LV_STATE_PRESSED);
+	lv_obj_set_style_bg_color(can_btn, theme()->text_primary, LV_STATE_PRESSED);
+	lv_obj_add_event_cb(can_btn, pin_cancel_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_t *can_lbl = lv_label_create(can_btn);
+	lv_obj_set_style_text_font(can_lbl, &font_ui_16, 0);
+	lv_obj_set_style_text_color(can_lbl, theme()->text_secondary, 0);
+	lv_label_set_text(can_lbl, tr("cancel"));
+	lv_obj_center(can_lbl);
+
 	poll_timer = lv_timer_create(poll_cb, 250, NULL);
 	lv_timer_pause(poll_timer);
 	theme_register_refresh(refresh_theme);
@@ -511,6 +698,8 @@ void tvcastpicker_open(void) {
 	if (!veil) {
 		build_modal();
 	}
+	pin_len = 0;
+	pin_buf[0] = '\0';
 	tvcast_icon_set_style(hdr_icon, theme()->accent, tvcast_is_connected());
 	lv_obj_set_hidden(veil, false);
 	lv_obj_move_foreground(veil);
@@ -522,6 +711,10 @@ void tvcastpicker_open(void) {
 void tvcastpicker_close(void) {
 	if (!veil) {
 		return;
+	}
+	if (tvcast_get_state(NULL, 0, NULL, 0) == TVCAST_STATE_PIN_REQUIRED) {
+		device_state_tvcast_disconnect();
+		player_refresh_now_playing();
 	}
 	lv_obj_set_hidden(veil, true);
 	if (poll_timer) {
