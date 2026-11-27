@@ -24,6 +24,7 @@
 #include "src/system/core/json.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/decode/decode.h"
 #include "src/system/library/albumart.h"
 #include "src/system/net/http.h"
 #include "src/system/net/tls.h"
@@ -117,8 +118,6 @@ static const char *mime_for_path(const char *path) {
 	}
 	return NULL;
 }
-
-bool tvcast_can_cast_file(const char *filepath) { return filepath && filepath[0] && mime_for_path(filepath) != NULL; }
 
 static void json_escape(const char *in, char *out, size_t size) {
 	if (!out || size == 0) {
@@ -2347,6 +2346,797 @@ static bool airplay_authenticate_hap(airplay_conn_t *conn, const tvcast_device_t
 	return false;
 }
 
+// ---------------------------------------------------------------------------
+// AirPlay 2 Real-Time Audio PCM source (decode.h + WAV + 44.1 kHz resampler)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	bool open;
+	bool is_wav;
+	decoder_t *dec;
+	FILE *wav_fp;
+	long wav_data_off;
+	uint64_t wav_total_frames;
+	uint64_t wav_cur_frame;
+	int wav_bits;
+	int src_rate;
+	int src_ch;
+	uint64_t total_frames;
+	uint64_t read_frames;
+	// Resampler input ring (stereo S16 at src_rate)
+	int16_t in_buf[2048 * 2];
+	int in_len;
+	double phase;
+} ap_pcm_src_t;
+
+static void ap_pcm_close(ap_pcm_src_t *s) {
+	if (!s) {
+		return;
+	}
+	if (s->dec) {
+		decoder_close(s->dec);
+		s->dec = NULL;
+	}
+	if (s->wav_fp) {
+		fclose(s->wav_fp);
+		s->wav_fp = NULL;
+	}
+	memset(s, 0, sizeof(*s));
+}
+
+static bool ap_pcm_open_wav(ap_pcm_src_t *s, const char *path) {
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return false;
+	}
+	uint8_t riff[12];
+	if (fread(riff, 1, 12, f) != 12 || memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0) {
+		fclose(f);
+		return false;
+	}
+	int fmt_ch = 0, fmt_rate = 0, fmt_bits = 0, fmt_tag = 0;
+	long data_off = -1;
+	uint32_t data_bytes = 0;
+
+	uint8_t chdr[8];
+	while (fread(chdr, 1, 8, f) == 8) {
+		uint32_t csz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) | ((uint32_t)chdr[6] << 16) |
+					   ((uint32_t)chdr[7] << 24);
+		if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16) {
+			uint8_t fmt[16];
+			if (fread(fmt, 1, 16, f) != 16) {
+				break;
+			}
+			fmt_tag = fmt[0] | (fmt[1] << 8);
+			fmt_ch = fmt[2] | (fmt[3] << 8);
+			fmt_rate = fmt[4] | (fmt[5] << 8) | (fmt[6] << 16) | (fmt[7] << 24);
+			fmt_bits = fmt[14] | (fmt[15] << 8);
+			if (csz > 16) {
+				fseek(f, (long)(csz - 16), SEEK_CUR);
+			}
+		} else if (memcmp(chdr, "data", 4) == 0) {
+			data_off = ftell(f);
+			data_bytes = csz;
+			break;
+		} else {
+			fseek(f, (long)(csz + (csz & 1u)), SEEK_CUR);
+		}
+	}
+
+	if ((fmt_tag != 1 && fmt_tag != 0xFFFE) || fmt_ch < 1 || fmt_ch > 2 || fmt_rate < 8000 ||
+		(fmt_bits != 16 && fmt_bits != 24) || data_off < 0 || data_bytes == 0) {
+		fclose(f);
+		return false;
+	}
+	int bpf = fmt_ch * (fmt_bits / 8);
+	s->open = true;
+	s->is_wav = true;
+	s->wav_fp = f;
+	s->wav_data_off = data_off;
+	s->wav_bits = fmt_bits;
+	s->src_rate = fmt_rate;
+	s->src_ch = fmt_ch;
+	s->wav_total_frames = data_bytes / (uint64_t)bpf;
+	s->total_frames = s->wav_total_frames;
+	s->wav_cur_frame = 0;
+	s->read_frames = 0;
+	return true;
+}
+
+static bool ap_pcm_seek(ap_pcm_src_t *s, double seconds) {
+	if (!s || !s->open || s->src_rate <= 0) {
+		return false;
+	}
+	if (seconds < 0.0) {
+		seconds = 0.0;
+	}
+	uint64_t target = (uint64_t)(seconds * (double)s->src_rate);
+	if (s->total_frames > 0 && target >= s->total_frames) {
+		target = s->total_frames - 1;
+	}
+	s->in_len = 0;
+	s->phase = 0.0;
+	if (s->is_wav) {
+		int bpf = s->src_ch * (s->wav_bits / 8);
+		if (fseeko(s->wav_fp, (off_t)s->wav_data_off + (off_t)target * bpf, SEEK_SET) == 0) {
+			s->wav_cur_frame = target;
+			s->read_frames = target;
+			return true;
+		}
+		return false;
+	}
+	if (s->dec && decoder_seek_to_frame(s->dec, target)) {
+		s->read_frames = target;
+		return true;
+	}
+	return false;
+}
+
+static bool ap_pcm_open(ap_pcm_src_t *s, const char *path, double start_pos) {
+	ap_pcm_close(s);
+	if (!path || !path[0]) {
+		return false;
+	}
+	const char *ext = file_ext(path);
+	if (strcasecmp(ext, "wav") == 0) {
+		if (!ap_pcm_open_wav(s, path)) {
+			return false;
+		}
+	} else {
+		decode_format_t fmt = decode_detect_format(path);
+		if (fmt == DECODE_FORMAT_UNKNOWN) {
+			return false;
+		}
+		decoder_t *dec = decoder_open(path, fmt);
+		if (!dec) {
+			return false;
+		}
+		if (fmt == DECODE_FORMAT_DSD) {
+			decoder_dsd_to_pcm(dec);
+		}
+		s->open = true;
+		s->dec = dec;
+		s->src_rate = decoder_sample_rate(dec);
+		s->src_ch = decoder_channels(dec);
+		s->total_frames = decoder_total_pcm_frames(dec);
+		if (s->src_rate <= 0 || s->src_ch <= 0) {
+			ap_pcm_close(s);
+			return false;
+		}
+	}
+	if (start_pos > 0.25) {
+		ap_pcm_seek(s, start_pos);
+	}
+	return true;
+}
+
+static int ap_pcm_read_src_stereo(ap_pcm_src_t *s, int16_t *dst, int max_frames) {
+	if (!s || !s->open || max_frames <= 0) {
+		return 0;
+	}
+	if (s->is_wav) {
+		if (s->wav_cur_frame >= s->wav_total_frames) {
+			return 0;
+		}
+		uint64_t rem = s->wav_total_frames - s->wav_cur_frame;
+		int want = (uint64_t)max_frames > rem ? (int)rem : max_frames;
+		int bpf = s->src_ch * (s->wav_bits / 8);
+		uint8_t raw[2048 * 6];
+		if (want > 2048) {
+			want = 2048;
+		}
+		size_t got = fread(raw, (size_t)bpf, (size_t)want, s->wav_fp);
+		for (size_t i = 0; i < got; i++) {
+			int16_t l = 0, r = 0;
+			const uint8_t *p = raw + i * (size_t)bpf;
+			if (s->wav_bits == 16) {
+				l = (int16_t)(p[0] | (p[1] << 8));
+				r = (s->src_ch >= 2) ? (int16_t)(p[2] | (p[3] << 8)) : l;
+			} else {
+				l = (int16_t)(p[1] | (p[2] << 8));
+				r = (s->src_ch >= 2) ? (int16_t)(p[4] | (p[5] << 8)) : l;
+			}
+			dst[i * 2] = l;
+			dst[i * 2 + 1] = r;
+		}
+		s->wav_cur_frame += got;
+		s->read_frames += got;
+		return (int)got;
+	}
+
+	short tmp[2048 * 2];
+	int want = max_frames > 2048 ? 2048 : max_frames;
+	if (s->src_ch > 2) {
+		want = max_frames > 512 ? 512 : max_frames;
+	}
+	uint64_t got = decoder_read_pcm_frames_s16(s->dec, (uint64_t)want, tmp);
+	if (got == 0) {
+		return 0;
+	}
+	if (s->src_ch == 2) {
+		memcpy(dst, tmp, (size_t)got * 4);
+	} else if (s->src_ch == 1) {
+		for (uint64_t i = 0; i < got; i++) {
+			dst[i * 2] = tmp[i];
+			dst[i * 2 + 1] = tmp[i];
+		}
+	} else {
+		for (uint64_t i = 0; i < got; i++) {
+			dst[i * 2] = tmp[i * (uint64_t)s->src_ch];
+			dst[i * 2 + 1] = tmp[i * (uint64_t)s->src_ch + 1];
+		}
+	}
+	s->read_frames += got;
+	return (int)got;
+}
+
+static int ap_pcm_read_44k(ap_pcm_src_t *s, int16_t out[352 * 2], bool *eof_out) {
+	*eof_out = false;
+	if (!s || !s->open) {
+		*eof_out = true;
+		return 0;
+	}
+	if (s->src_rate == 44100) {
+		int got = 0;
+		while (got < 352) {
+			int n = ap_pcm_read_src_stereo(s, out + got * 2, 352 - got);
+			if (n <= 0) {
+				*eof_out = true;
+				break;
+			}
+			got += n;
+		}
+		return got;
+	}
+
+	double step = (double)s->src_rate / 44100.0;
+	int out_n = 0;
+	while (out_n < 352) {
+		int idx = (int)s->phase;
+		if (idx + 1 >= s->in_len) {
+			if (idx > 0 && idx < s->in_len) {
+				int rem = s->in_len - idx;
+				memmove(s->in_buf, s->in_buf + idx * 2, (size_t)rem * 4);
+				s->in_len = rem;
+				s->phase -= (double)idx;
+			} else if (idx >= s->in_len) {
+				s->in_len = 0;
+				s->phase = 0.0;
+			}
+			int room = 2048 - s->in_len;
+			int n = ap_pcm_read_src_stereo(s, s->in_buf + s->in_len * 2, room);
+			if (n <= 0) {
+				*eof_out = true;
+				break;
+			}
+			s->in_len += n;
+			idx = (int)s->phase;
+			if (idx + 1 >= s->in_len) {
+				*eof_out = true;
+				break;
+			}
+		}
+		double frac = s->phase - (double)idx;
+		double l = (double)s->in_buf[idx * 2] * (1.0 - frac) + (double)s->in_buf[(idx + 1) * 2] * frac;
+		double r = (double)s->in_buf[idx * 2 + 1] * (1.0 - frac) + (double)s->in_buf[(idx + 1) * 2 + 1] * frac;
+		if (l > 32767.0) {
+			l = 32767.0;
+		} else if (l < -32768.0) {
+			l = -32768.0;
+		}
+		if (r > 32767.0) {
+			r = 32767.0;
+		} else if (r < -32768.0) {
+			r = -32768.0;
+		}
+		out[out_n * 2] = (int16_t)l;
+		out[out_n * 2 + 1] = (int16_t)r;
+		out_n++;
+		s->phase += step;
+	}
+	return out_n;
+}
+
+static int udp_bind_ephemeral(uint16_t *port_out) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		return -1;
+	}
+	struct sockaddr_in a;
+	memset(&a, 0, sizeof(a));
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_ANY);
+	a.sin_port = 0;
+	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+		close(fd);
+		return -1;
+	}
+	socklen_t len = sizeof(a);
+	if (getsockname(fd, (struct sockaddr *)&a, &len) != 0) {
+		close(fd);
+		return -1;
+	}
+	if (port_out) {
+		*port_out = ntohs(a.sin_port);
+	}
+	return fd;
+}
+
+static int64_t now_ns(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static double volume_pct_to_airplay_db(int pct) {
+	if (pct <= 0) {
+		return -144.0;
+	}
+	if (pct >= 100) {
+		return 0.0;
+	}
+	return -30.0 + ((double)pct / 100.0) * 30.0;
+}
+
+static void airplay2_send_volume(airplay_conn_t *conn, const char *rtsp_uri, int pct) {
+	char body[64];
+	int bl = snprintf(body, sizeof(body), "volume: %.6f\r\n", volume_pct_to_airplay_db(pct));
+	if (bl > 0) {
+		airplay_rtsp_request(conn, "SET_PARAMETER", rtsp_uri, "text/parameters", NULL, (const uint8_t *)body,
+							 (size_t)bl, NULL);
+	}
+}
+
+static void airplay2_send_flush(airplay_conn_t *conn, const char *rtsp_uri, uint16_t seq, uint32_t rtp_ts) {
+	char hdr[96];
+	snprintf(hdr, sizeof(hdr), "RTP-Info: seq=%u;rtptime=%u\r\n", (unsigned)seq, (unsigned)rtp_ts);
+	airplay_rtsp_request(conn, "FLUSH", rtsp_uri, NULL, hdr, NULL, 0, NULL);
+}
+
+static void handle_ntp_timing_req(int tfd) {
+	uint8_t req[64];
+	struct sockaddr_in peer;
+	socklen_t plen = sizeof(peer);
+	ssize_t n = recvfrom(tfd, req, sizeof(req), 0, (struct sockaddr *)&peer, &plen);
+	if (n < 32 || req[1] != 0xD2) {
+		return;
+	}
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	uint32_t sec = (uint32_t)((uint64_t)ts.tv_sec + 2208988800ULL);
+	uint32_t frac = (uint32_t)(((uint64_t)ts.tv_nsec << 32) / 1000000000ULL);
+
+	uint8_t resp[32];
+	resp[0] = 0x80;
+	resp[1] = 0xD3;
+	resp[2] = 0x00;
+	resp[3] = 0x07;
+	memset(resp + 4, 0, 4);
+	memcpy(resp + 8, req + 24, 8); // originate timestamp
+	resp[16] = (uint8_t)(sec >> 24);
+	resp[17] = (uint8_t)(sec >> 16);
+	resp[18] = (uint8_t)(sec >> 8);
+	resp[19] = (uint8_t)(sec & 0xFF);
+	resp[20] = (uint8_t)(frac >> 24);
+	resp[21] = (uint8_t)(frac >> 16);
+	resp[22] = (uint8_t)(frac >> 8);
+	resp[23] = (uint8_t)(frac & 0xFF);
+	memcpy(resp + 24, resp + 16, 8);
+	sendto(tfd, resp, sizeof(resp), 0, (struct sockaddr *)&peer, plen);
+}
+
+#define AP2_RETX_SLOTS 64
+typedef struct {
+	uint16_t seq;
+	uint8_t data[12 + 1420 + 16 + 8];
+	size_t len;
+} ap2_retx_pkt_t;
+
+static void run_airplay2_rtsp_audio(airplay_conn_t *conn, const tvcast_device_t *dev, const char *session_id) {
+	uint16_t local_ctrl_port = 0, local_timing_port = 0;
+	int ctrl_fd = udp_bind_ephemeral(&local_ctrl_port);
+	int timing_fd = udp_bind_ephemeral(&local_timing_port);
+	int data_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	int event_fd = -1;
+	ap2_retx_pkt_t *retx_ring = NULL;
+	ap_pcm_src_t pcm;
+	memset(&pcm, 0, sizeof(pcm));
+
+	if (ctrl_fd < 0 || timing_fd < 0 || data_fd < 0) {
+		pthread_mutex_lock(&state_lock);
+		snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+		pthread_mutex_unlock(&state_lock);
+		goto cleanup;
+	}
+
+	uint32_t sid_num = (uint32_t)(now_ms() & 0x7FFFFFFF) | 0x10000u;
+	char rtsp_uri[128];
+	snprintf(rtsp_uri, sizeof(rtsp_uri), "rtsp://%s/%u", local_ip, (unsigned)sid_num);
+
+	// Build a stable deviceID MAC-style string.
+	char dev_mac[24] = "AA:BB:CC:DD:EE:FF";
+	if (strlen(session_id) >= 12) {
+		snprintf(dev_mac, sizeof(dev_mac), "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c", toupper((unsigned char)session_id[0]),
+				 toupper((unsigned char)session_id[1]), toupper((unsigned char)session_id[2]),
+				 toupper((unsigned char)session_id[3]), toupper((unsigned char)session_id[4]),
+				 toupper((unsigned char)session_id[5]), toupper((unsigned char)session_id[6]),
+				 toupper((unsigned char)session_id[7]), toupper((unsigned char)session_id[9]),
+				 toupper((unsigned char)session_id[10]), toupper((unsigned char)session_id[11]),
+				 toupper((unsigned char)session_id[12]));
+	}
+
+	// SETUP Phase 1: try timingProtocol="None", fallback to "NTP" if rejected.
+	uint8_t sbuf[1024];
+	size_t slen = airplay_build_setup1_bplist(dev_mac, session_id, "None", 0, sbuf, sizeof(sbuf));
+	airplay_http_resp_t r1;
+	memset(&r1, 0, sizeof(r1));
+	bool s1_ok = slen > 0 && airplay_rtsp_request(conn, "SETUP", rtsp_uri, "application/x-apple-binary-plist", NULL,
+												  sbuf, slen, &r1);
+	fprintf(stderr, "tvcast-ap2: SETUP phase 1 (None) -> %d (ok=%d)\n", r1.status, s1_ok ? 1 : 0);
+	if (!s1_ok || r1.status < 200 || r1.status >= 300) {
+		airplay_resp_free(&r1);
+		slen = airplay_build_setup1_bplist(dev_mac, session_id, "NTP", local_timing_port, sbuf, sizeof(sbuf));
+		s1_ok = slen > 0 && airplay_rtsp_request(conn, "SETUP", rtsp_uri, "application/x-apple-binary-plist", NULL,
+												 sbuf, slen, &r1);
+		fprintf(stderr, "tvcast-ap2: SETUP phase 1 (NTP) -> %d (ok=%d)\n", r1.status, s1_ok ? 1 : 0);
+	}
+	if (!s1_ok || r1.status < 200 || r1.status >= 300) {
+		int st = r1.status;
+		airplay_resp_free(&r1);
+		pthread_mutex_lock(&state_lock);
+		if (st > 0) {
+			snprintf(sess_error, sizeof(sess_error), "AirPlay SETUP1 %d", st);
+		} else {
+			snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+		}
+		pthread_mutex_unlock(&state_lock);
+		goto cleanup;
+	}
+	airplay_setup_ports_t p1;
+	memset(&p1, 0, sizeof(p1));
+	if (r1.body && r1.body_len > 0) {
+		airplay_parse_setup_resp(r1.body, r1.body_len, &p1);
+	}
+	airplay_resp_free(&r1);
+	fprintf(stderr, "tvcast-ap2: phase 1 eventPort=%u timingPort=%u\n", (unsigned)p1.event_port,
+			(unsigned)p1.timing_port);
+
+	if (p1.event_port > 0) {
+		event_fd = tcp_connect_timeout(dev->ip, p1.event_port, 2000);
+		if (event_fd >= 0) {
+			int fl = fcntl(event_fd, F_GETFL, 0);
+			if (fl >= 0) {
+				fcntl(event_fd, F_SETFL, fl | O_NONBLOCK);
+			}
+		}
+	}
+
+	// SETUP Phase 2: negotiate realtime ALAC audio stream (type=96, ct=2, audioFormat=0x40000, shk).
+	uint8_t shk[32];
+	int rfd = open("/dev/urandom", O_RDONLY);
+	if (rfd >= 0) {
+		ssize_t unused = read(rfd, shk, sizeof(shk));
+		(void)unused;
+		close(rfd);
+	} else {
+		for (int i = 0; i < 32; i++) {
+			shk[i] = (uint8_t)(i * 43 + 9);
+		}
+	}
+
+	slen = airplay_build_setup2_bplist(shk, local_ctrl_port, (uint64_t)sid_num, sbuf, sizeof(sbuf));
+	airplay_http_resp_t r2;
+	memset(&r2, 0, sizeof(r2));
+	bool s2_ok = slen > 0 && airplay_rtsp_request(conn, "SETUP", rtsp_uri, "application/x-apple-binary-plist", NULL,
+												  sbuf, slen, &r2);
+	fprintf(stderr, "tvcast-ap2: SETUP phase 2 -> %d (ok=%d)\n", r2.status, s2_ok ? 1 : 0);
+	if (!s2_ok || r2.status < 200 || r2.status >= 300) {
+		int st = r2.status;
+		airplay_resp_free(&r2);
+		pthread_mutex_lock(&state_lock);
+		if (st > 0) {
+			snprintf(sess_error, sizeof(sess_error), "AirPlay SETUP2 %d", st);
+		} else {
+			snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+		}
+		pthread_mutex_unlock(&state_lock);
+		goto cleanup;
+	}
+	airplay_setup_ports_t p2;
+	memset(&p2, 0, sizeof(p2));
+	if (r2.body && r2.body_len > 0) {
+		airplay_parse_setup_resp(r2.body, r2.body_len, &p2);
+	}
+	airplay_resp_free(&r2);
+	fprintf(stderr, "tvcast-ap2: phase 2 dataPort=%u controlPort=%u\n", (unsigned)p2.data_port,
+			(unsigned)p2.control_port);
+	if (p2.data_port == 0) {
+		pthread_mutex_lock(&state_lock);
+		snprintf(sess_error, sizeof(sess_error), "AirPlay no dataPort");
+		pthread_mutex_unlock(&state_lock);
+		goto cleanup;
+	}
+
+	// RECORD: tell receiver to begin accepting audio packets.
+	airplay_http_resp_t rrec;
+	memset(&rrec, 0, sizeof(rrec));
+	bool rec_ok = airplay_rtsp_request(conn, "RECORD", rtsp_uri, NULL, NULL, NULL, 0, &rrec);
+	fprintf(stderr, "tvcast-ap2: RECORD -> %d (ok=%d)\n", rrec.status, rec_ok ? 1 : 0);
+	int rec_st = rrec.status;
+	airplay_resp_free(&rrec);
+	if (!rec_ok || rec_st < 200 || rec_st >= 300) {
+		pthread_mutex_lock(&state_lock);
+		if (rec_st > 0) {
+			snprintf(sess_error, sizeof(sess_error), "AirPlay RECORD %d", rec_st);
+		} else {
+			snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+		}
+		pthread_mutex_unlock(&state_lock);
+		goto cleanup;
+	}
+
+	int init_vol = 50;
+	pthread_mutex_lock(&state_lock);
+	init_vol = pb_volume;
+	sess_state = TVCAST_STATE_CONNECTED;
+	sess_error[0] = '\0';
+	pthread_mutex_unlock(&state_lock);
+	airplay2_send_volume(conn, rtsp_uri, init_vol);
+
+	struct sockaddr_in data_dst, ctrl_dst;
+	memset(&data_dst, 0, sizeof(data_dst));
+	data_dst.sin_family = AF_INET;
+	data_dst.sin_port = htons(p2.data_port);
+	inet_pton(AF_INET, dev->ip, &data_dst.sin_addr);
+
+	memset(&ctrl_dst, 0, sizeof(ctrl_dst));
+	ctrl_dst.sin_family = AF_INET;
+	ctrl_dst.sin_port = htons(p2.control_port ? p2.control_port : p2.data_port);
+	inet_pton(AF_INET, dev->ip, &ctrl_dst.sin_addr);
+
+	retx_ring = calloc(AP2_RETX_SLOTS, sizeof(*retx_ring));
+
+	uint16_t seq = 1;
+	uint32_t rtp_ts = 11025;
+	uint32_t ssrc = sid_num ^ 0xA1B2C3D4u;
+	uint64_t nonce_ctr = 0;
+	bool playing = false;
+	bool first_pkt = true;
+	int pkts_since_sync = 0;
+	int64_t next_pkt_ns = 0;
+	int64_t last_feedback_ms = now_ms();
+	const int64_t PKT_INTERVAL_NS = 7981859LL; // 352 / 44100 seconds
+
+	for (;;) {
+		pending_cmds_t c;
+		take_pending_cmds(&c);
+		if (c.do_disconnect) {
+			airplay_rtsp_request(conn, "TEARDOWN", rtsp_uri, NULL, NULL, NULL, 0, NULL);
+			break;
+		}
+
+		if (c.do_load) {
+			if (playing) {
+				airplay2_send_flush(conn, rtsp_uri, seq, rtp_ts);
+			}
+			if (ap_pcm_open(&pcm, c.load_path, c.load_pos)) {
+				playing = !c.load_paused;
+				first_pkt = true;
+				pkts_since_sync = 0;
+				next_pkt_ns = now_ns();
+				double dur = pcm.total_frames > 0 && pcm.src_rate > 0
+								 ? (double)pcm.total_frames / (double)pcm.src_rate
+								 : 0.0;
+				pthread_mutex_lock(&state_lock);
+				sess_error[0] = '\0';
+				pb_status = c.load_paused ? AUDIO_STATUS_PAUSED : AUDIO_STATUS_PLAYING;
+				pb_pos = c.load_pos > 0 ? c.load_pos : 0.0;
+				pb_dur = dur;
+				pb_pos_ts = now_ms();
+				pb_completed = false;
+				pthread_mutex_unlock(&state_lock);
+			} else {
+				playing = false;
+				pthread_mutex_lock(&state_lock);
+				snprintf(sess_error, sizeof(sess_error), "%s", tr("tvcast_unsupported_format"));
+				pb_status = AUDIO_STATUS_STOPPED;
+				pthread_mutex_unlock(&state_lock);
+			}
+		}
+
+		if (c.do_pause) {
+			if (playing) {
+				airplay2_send_flush(conn, rtsp_uri, seq, rtp_ts);
+			}
+			playing = false;
+		}
+		if (c.do_play) {
+			if (pcm.open) {
+				playing = true;
+				first_pkt = true;
+				pkts_since_sync = 0;
+				next_pkt_ns = now_ns();
+			}
+		}
+		if (c.do_stop) {
+			if (playing) {
+				airplay2_send_flush(conn, rtsp_uri, seq, rtp_ts);
+			}
+			playing = false;
+			ap_pcm_close(&pcm);
+		}
+		if (c.do_seek && pcm.open) {
+			airplay2_send_flush(conn, rtsp_uri, seq, rtp_ts);
+			ap_pcm_seek(&pcm, c.seek_pos);
+			first_pkt = true;
+			pkts_since_sync = 0;
+			next_pkt_ns = now_ns();
+		}
+		if (c.do_vol) {
+			airplay2_send_volume(conn, rtsp_uri, c.vol_val);
+		}
+
+		// Periodic POST /feedback keepalive (every 2 seconds).
+		int64_t t_ms = now_ms();
+		if (t_ms - last_feedback_ms >= 2000) {
+			last_feedback_ms = t_ms;
+			airplay_http_resp_t fb;
+			if (!airplay_rtsp_request(conn, "POST", "/feedback", NULL, NULL, NULL, 0, &fb)) {
+				fprintf(stderr, "tvcast-ap2: POST /feedback transport error, disconnecting\n");
+				break;
+			}
+			airplay_resp_free(&fb);
+		}
+
+		// Send one paced 352-frame ALAC RTP packet when due.
+		if (playing && pcm.open) {
+			int64_t t_ns = now_ns();
+			if (next_pkt_ns == 0 || t_ns - next_pkt_ns > 150000000LL) {
+				next_pkt_ns = t_ns; // resync clock after pause or stall
+			}
+			if (t_ns >= next_pkt_ns) {
+				int16_t frame_pcm[352 * 2];
+				bool eof = false;
+				int got = ap_pcm_read_44k(&pcm, frame_pcm, &eof);
+				if (got > 0) {
+					if (got < 352) {
+						memset(frame_pcm + got * 2, 0, (size_t)(352 - got) * 4);
+					}
+					if (first_pkt || pkts_since_sync >= 125) {
+						uint8_t sync[20];
+						airplay_build_rtcp_sync(first_pkt, rtp_ts - 11025u, rtp_ts, sync);
+						sendto(ctrl_fd, sync, sizeof(sync), 0, (struct sockaddr *)&ctrl_dst, sizeof(ctrl_dst));
+						pkts_since_sync = 0;
+					}
+					uint8_t alac[1424];
+					size_t alen = airplay_pack_alac_verbatim(frame_pcm, 352, alac, sizeof(alac));
+					uint8_t rtp[12 + 1424 + 16 + 8];
+					size_t rlen = airplay_build_rtp_packet(shk, seq, rtp_ts, ssrc, first_pkt, nonce_ctr++, alac,
+														   alen, rtp, sizeof(rtp));
+					if (rlen > 0) {
+						sendto(data_fd, rtp, rlen, 0, (struct sockaddr *)&data_dst, sizeof(data_dst));
+						if (retx_ring && rlen <= sizeof(retx_ring[0].data)) {
+							ap2_retx_pkt_t *slot = &retx_ring[seq & (AP2_RETX_SLOTS - 1)];
+							slot->seq = seq;
+							memcpy(slot->data, rtp, rlen);
+							slot->len = rlen;
+						}
+					}
+					seq++;
+					rtp_ts += 352;
+					first_pkt = false;
+					pkts_since_sync++;
+					next_pkt_ns += PKT_INTERVAL_NS;
+
+					// Periodically sync progress back to UI state (~4 Hz).
+					if ((seq & 31) == 0 && pcm.src_rate > 0) {
+						double pos = (double)pcm.read_frames / (double)pcm.src_rate;
+						pthread_mutex_lock(&state_lock);
+						pb_pos = pos;
+						pb_pos_ts = now_ms();
+						pthread_mutex_unlock(&state_lock);
+					}
+				}
+				if (eof) {
+					playing = false;
+					ap_pcm_close(&pcm);
+					pthread_mutex_lock(&state_lock);
+					pb_status = AUDIO_STATUS_STOPPED;
+					pb_completed = true;
+					pthread_mutex_unlock(&state_lock);
+				}
+			}
+		}
+
+		// Compute poll timeout: wait until next RTP packet if playing, else 150 ms.
+		int wait_ms = 150;
+		if (playing && pcm.open) {
+			int64_t rem_ns = next_pkt_ns - now_ns();
+			if (rem_ns <= 0) {
+				wait_ms = 0;
+			} else {
+				wait_ms = (int)(rem_ns / 1000000LL);
+				if (wait_ms > 10) {
+					wait_ms = 10;
+				}
+			}
+		}
+
+		struct pollfd pfds[4];
+		int nfds = 0;
+		pfds[nfds++] = (struct pollfd){.fd = wake_pipe[0], .events = POLLIN};
+		int ci = nfds;
+		pfds[nfds++] = (struct pollfd){.fd = ctrl_fd, .events = POLLIN};
+		int ti = nfds;
+		pfds[nfds++] = (struct pollfd){.fd = timing_fd, .events = POLLIN};
+		int ei = -1;
+		if (event_fd >= 0) {
+			ei = nfds;
+			pfds[nfds++] = (struct pollfd){.fd = event_fd, .events = POLLIN};
+		}
+
+		if (poll(pfds, (nfds_t)nfds, wait_ms) > 0) {
+			if (pfds[0].revents & POLLIN) {
+				drain_wake();
+			}
+			if (pfds[ci].revents & POLLIN) {
+				uint8_t cbuf[64];
+				struct sockaddr_in peer;
+				socklen_t plen = sizeof(peer);
+				ssize_t n = recvfrom(ctrl_fd, cbuf, sizeof(cbuf), 0, (struct sockaddr *)&peer, &plen);
+				// RTCP retransmit request: 0x80 0xD5 <seq_hi> <seq_lo> <cnt_hi> <cnt_lo>
+				if (n >= 8 && cbuf[1] == 0xD5 && retx_ring) {
+					uint16_t rseq = (uint16_t)((cbuf[4] << 8) | cbuf[5]);
+					uint16_t rcnt = (uint16_t)((cbuf[6] << 8) | cbuf[7]);
+					if (rcnt > 16) {
+						rcnt = 16;
+					}
+					for (uint16_t k = 0; k < rcnt; k++) {
+						uint16_t want = (uint16_t)(rseq + k);
+						ap2_retx_pkt_t *slot = &retx_ring[want & (AP2_RETX_SLOTS - 1)];
+						if (slot->len > 0 && slot->seq == want) {
+							uint8_t rp[4 + 12 + 1420 + 16 + 8];
+							rp[0] = 0x80;
+							rp[1] = 0xD6;
+							rp[2] = (uint8_t)(want >> 8);
+							rp[3] = (uint8_t)(want & 0xFF);
+							memcpy(rp + 4, slot->data, slot->len);
+							sendto(ctrl_fd, rp, 4 + slot->len, 0, (struct sockaddr *)&peer, plen);
+						}
+					}
+				}
+			}
+			if (pfds[ti].revents & POLLIN) {
+				handle_ntp_timing_req(timing_fd);
+			}
+			if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+				uint8_t drain[512];
+				ssize_t n = recv(event_fd, drain, sizeof(drain), 0);
+				if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+					close(event_fd);
+					event_fd = -1;
+				}
+			}
+		}
+	}
+
+cleanup:
+	ap_pcm_close(&pcm);
+	free(retx_ring);
+	if (event_fd >= 0) {
+		close(event_fd);
+	}
+	if (ctrl_fd >= 0) {
+		close(ctrl_fd);
+	}
+	if (timing_fd >= 0) {
+		close(timing_fd);
+	}
+	if (data_fd >= 0) {
+		close(data_fd);
+	}
+}
+
 static void run_airplay_session(const tvcast_device_t *dev) {
 	static const char *AP_PROTO_HDR = "X-Apple-ProtocolVersion: 1\r\n";
 
@@ -2392,6 +3182,13 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 				goto out;
 			}
 		}
+	}
+
+	// AirPlay 2 (HAP-encrypted) devices — including Roku TV, Apple TV, HomePod, Sonos,
+	// and modern Smart TVs — stream audio via RTSP SETUP + RECORD + encrypted RTP ALAC.
+	if (conn.encrypted) {
+		run_airplay2_rtsp_audio(&conn, dev, session_id);
+		goto out;
 	}
 
 	// Open the PTTH/1.0 reverse event channel (keeps AirPlay 2 sessions alive on Roku TV / Apple TV).
@@ -2803,6 +3600,19 @@ bool tvcast_current_device_id(char *out, size_t size) {
 	}
 	pthread_mutex_unlock(&state_lock);
 	return active;
+}
+
+bool tvcast_can_cast_file(const char *filepath) {
+	if (!filepath || !filepath[0]) {
+		return false;
+	}
+	if (mime_for_path(filepath) != NULL) {
+		return true;
+	}
+	pthread_mutex_lock(&state_lock);
+	bool is_ap = (sess_state != TVCAST_STATE_IDLE && active_dev.proto == TVCAST_PROTO_AIRPLAY);
+	pthread_mutex_unlock(&state_lock);
+	return is_ap && decode_detect_format(filepath) != DECODE_FORMAT_UNKNOWN;
 }
 
 void tvcast_load_track(const char *filepath, const song_metadata_t *meta, double position, bool paused) {

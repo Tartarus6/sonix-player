@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 // ---------------------------------------------------------------------------
@@ -1293,6 +1294,16 @@ void ap_hap_derive_control_keys(const uint8_t *secret, size_t secret_len, uint8_
 void airplay_conn_init(airplay_conn_t *c, int fd, const char *ip, uint16_t port, const char *session_id) {
 	memset(c, 0, sizeof(*c));
 	c->fd = fd;
+	c->rtsp_cseq = 1;
+	uint8_t r[12];
+	if (!fill_random(r, sizeof(r))) {
+		for (int i = 0; i < 12; i++) {
+			r[i] = (uint8_t)(i * 31 + 11);
+		}
+	}
+	snprintf(c->dacp_id, sizeof(c->dacp_id), "%02X%02X%02X%02X%02X%02X%02X%02X", r[0], r[1], r[2], r[3], r[4], r[5],
+			 r[6], r[7]);
+	c->active_remote = load_le32(r + 8) | 1u;
 	if (ip && ip[0]) {
 		snprintf(c->host, sizeof(c->host), "%.48s:%u", ip, (unsigned)port);
 	}
@@ -1481,49 +1492,7 @@ static bool conn_read_line(airplay_conn_t *c, char *line, size_t cap) {
 	}
 }
 
-bool airplay_http_request(airplay_conn_t *c, const char *method, const char *path, const char *content_type,
-						  const char *extra_headers, const uint8_t *body, size_t body_len, airplay_http_resp_t *out) {
-	if (!c || c->fd < 0 || !method || !path) {
-		return false;
-	}
-	if (out) {
-		memset(out, 0, sizeof(*out));
-	}
-
-	bool has_conn_hdr = extra_headers && strcasestr(extra_headers, "Connection:") != NULL;
-	bool send_clen = (body_len > 0 || strcasecmp(method, "POST") == 0);
-	char clen_hdr[48] = "";
-	if (send_clen) {
-		snprintf(clen_hdr, sizeof(clen_hdr), "Content-Length: %zu\r\n", body_len);
-	}
-	char hdr[1024];
-	int hl = snprintf(hdr, sizeof(hdr),
-					  "%s %s HTTP/1.1\r\n"
-					  "%s%s%s"
-					  "User-Agent: AirPlay/320.20\r\n"
-					  "X-Apple-Client-Name: HiBy\r\n"
-					  "%s%s%s"
-					  "%s%s%s"
-					  "%s"
-					  "%s"
-					  "%s\r\n",
-					  method, path, c->host[0] ? "Host: " : "", c->host[0] ? c->host : "", c->host[0] ? "\r\n" : "",
-					  c->session_id[0] ? "X-Apple-Session-ID: " : "", c->session_id[0] ? c->session_id : "",
-					  c->session_id[0] ? "\r\n" : "", content_type ? "Content-Type: " : "",
-					  content_type ? content_type : "", content_type ? "\r\n" : "", extra_headers ? extra_headers : "",
-					  clen_hdr, has_conn_hdr ? "" : "Connection: keep-alive\r\n");
-	if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
-		return false;
-	}
-	if (!conn_send(c, (const uint8_t *)hdr, (size_t)hl)) {
-		return false;
-	}
-	if (body && body_len > 0) {
-		if (!conn_send(c, body, body_len)) {
-			return false;
-		}
-	}
-
+static bool conn_read_response(airplay_conn_t *c, airplay_http_resp_t *out) {
 	char line[512];
 	if (!conn_read_line(c, line, sizeof(line))) {
 		return false;
@@ -1626,6 +1595,95 @@ bool airplay_http_request(airplay_conn_t *c, const char *method, const char *pat
 		free(rbuf);
 	}
 	return true;
+}
+
+bool airplay_http_request(airplay_conn_t *c, const char *method, const char *path, const char *content_type,
+						  const char *extra_headers, const uint8_t *body, size_t body_len, airplay_http_resp_t *out) {
+	if (!c || c->fd < 0 || !method || !path) {
+		return false;
+	}
+	if (out) {
+		memset(out, 0, sizeof(*out));
+	}
+
+	bool has_conn_hdr = extra_headers && strcasestr(extra_headers, "Connection:") != NULL;
+	bool send_clen = (body_len > 0 || strcasecmp(method, "POST") == 0);
+	char clen_hdr[48] = "";
+	if (send_clen) {
+		snprintf(clen_hdr, sizeof(clen_hdr), "Content-Length: %zu\r\n", body_len);
+	}
+	char hdr[1024];
+	int hl = snprintf(hdr, sizeof(hdr),
+					  "%s %s HTTP/1.1\r\n"
+					  "%s%s%s"
+					  "User-Agent: AirPlay/366.0\r\n"
+					  "X-Apple-Client-Name: HiBy\r\n"
+					  "%s%s%s"
+					  "%s%s%s"
+					  "%s"
+					  "%s"
+					  "%s\r\n",
+					  method, path, c->host[0] ? "Host: " : "", c->host[0] ? c->host : "", c->host[0] ? "\r\n" : "",
+					  c->session_id[0] ? "X-Apple-Session-ID: " : "", c->session_id[0] ? c->session_id : "",
+					  c->session_id[0] ? "\r\n" : "", content_type ? "Content-Type: " : "",
+					  content_type ? content_type : "", content_type ? "\r\n" : "", extra_headers ? extra_headers : "",
+					  clen_hdr, has_conn_hdr ? "" : "Connection: keep-alive\r\n");
+	if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
+		return false;
+	}
+	if (!conn_send(c, (const uint8_t *)hdr, (size_t)hl)) {
+		return false;
+	}
+	if (body && body_len > 0) {
+		if (!conn_send(c, body, body_len)) {
+			return false;
+		}
+	}
+	return conn_read_response(c, out);
+}
+
+bool airplay_rtsp_request(airplay_conn_t *c, const char *method, const char *uri, const char *content_type,
+						  const char *extra_headers, const uint8_t *body, size_t body_len, airplay_http_resp_t *out) {
+	if (!c || c->fd < 0 || !method || !uri) {
+		return false;
+	}
+	if (out) {
+		memset(out, 0, sizeof(*out));
+	}
+
+	char clen_hdr[48] = "";
+	if (body_len > 0) {
+		snprintf(clen_hdr, sizeof(clen_hdr), "Content-Length: %zu\r\n", body_len);
+	}
+	char hdr[1024];
+	int hl = snprintf(hdr, sizeof(hdr),
+					  "%s %s RTSP/1.0\r\n"
+					  "CSeq: %u\r\n"
+					  "DACP-ID: %s\r\n"
+					  "Active-Remote: %u\r\n"
+					  "User-Agent: AirPlay/366.0\r\n"
+					  "X-Apple-Client-Name: HiBy\r\n"
+					  "%s%s%s"
+					  "%s%s%s"
+					  "%s"
+					  "%s\r\n",
+					  method, uri, c->rtsp_cseq++, c->dacp_id, c->active_remote,
+					  c->session_id[0] ? "X-Apple-Session-ID: " : "", c->session_id[0] ? c->session_id : "",
+					  c->session_id[0] ? "\r\n" : "", content_type ? "Content-Type: " : "",
+					  content_type ? content_type : "", content_type ? "\r\n" : "", extra_headers ? extra_headers : "",
+					  clen_hdr);
+	if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
+		return false;
+	}
+	if (!conn_send(c, (const uint8_t *)hdr, (size_t)hl)) {
+		return false;
+	}
+	if (body && body_len > 0) {
+		if (!conn_send(c, body, body_len)) {
+			return false;
+		}
+	}
+	return conn_read_response(c, out);
 }
 
 bool airplay_start_reverse(airplay_conn_t *c, int *http_status) {
@@ -2361,4 +2419,510 @@ bool airplay_parse_playback_info(const uint8_t *body, size_t len, airplay_playba
 		info->has_ready = true;
 	}
 	return info->has_position || info->has_duration || info->has_rate || info->has_ready;
+}
+
+// ---------------------------------------------------------------------------
+// AirPlay 2 Real-Time Audio: SETUP Phase 1 & 2 bplist, response parser,
+// ALAC verbatim packer, RTP ChaCha20-Poly1305 packetizer, and RTCP Sync
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	uint8_t *out;
+	size_t cap;
+	size_t pos;
+	uint16_t offsets[64];
+	uint8_t nobjs;
+	bool err;
+} bpw_t;
+
+static void bpw_init(bpw_t *w, uint8_t *out, size_t cap) {
+	memset(w, 0, sizeof(*w));
+	w->out = out;
+	w->cap = cap;
+	if (cap < 64) {
+		w->err = true;
+		return;
+	}
+	memcpy(out, "bplist00", 8);
+	w->pos = 8;
+}
+
+static uint8_t bpw_begin_obj(bpw_t *w) {
+	if (w->err || w->nobjs >= 64) {
+		w->err = true;
+		return 0;
+	}
+	uint8_t id = w->nobjs++;
+	w->offsets[id] = (uint16_t)w->pos;
+	return id;
+}
+
+static uint8_t bpw_str(bpw_t *w, const char *s) {
+	uint8_t id = bpw_begin_obj(w);
+	if (w->err || !bplist_write_ascii(w->out, w->cap, &w->pos, s ? s : "")) {
+		w->err = true;
+	}
+	return id;
+}
+
+static uint8_t bpw_bool(bpw_t *w, bool v) {
+	uint8_t id = bpw_begin_obj(w);
+	if (w->err || w->pos + 1 > w->cap) {
+		w->err = true;
+		return id;
+	}
+	w->out[w->pos++] = v ? 0x09 : 0x08;
+	return id;
+}
+
+static uint8_t bpw_uint(bpw_t *w, uint64_t v) {
+	uint8_t id = bpw_begin_obj(w);
+	if (w->err) {
+		return id;
+	}
+	if (v <= 0xFFu) {
+		if (w->pos + 2 > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = 0x10;
+		w->out[w->pos++] = (uint8_t)v;
+	} else if (v <= 0xFFFFu) {
+		if (w->pos + 3 > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = 0x11;
+		w->out[w->pos++] = (uint8_t)(v >> 8);
+		w->out[w->pos++] = (uint8_t)(v & 0xFF);
+	} else if (v <= 0xFFFFFFFFu) {
+		if (w->pos + 5 > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = 0x12;
+		w->out[w->pos++] = (uint8_t)(v >> 24);
+		w->out[w->pos++] = (uint8_t)(v >> 16);
+		w->out[w->pos++] = (uint8_t)(v >> 8);
+		w->out[w->pos++] = (uint8_t)(v & 0xFF);
+	} else {
+		if (w->pos + 9 > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = 0x13;
+		store_be64(w->out + w->pos, v);
+		w->pos += 8;
+	}
+	return id;
+}
+
+static uint8_t bpw_data(bpw_t *w, const uint8_t *data, size_t len) {
+	uint8_t id = bpw_begin_obj(w);
+	if (w->err || len >= 256) {
+		w->err = true;
+		return id;
+	}
+	if (len < 15) {
+		if (w->pos + 1 + len > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = (uint8_t)(0x40 | len);
+	} else {
+		if (w->pos + 3 + len > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = 0x4F;
+		w->out[w->pos++] = 0x10;
+		w->out[w->pos++] = (uint8_t)len;
+	}
+	if (len > 0) {
+		memcpy(w->out + w->pos, data, len);
+		w->pos += len;
+	}
+	return id;
+}
+
+static uint8_t bpw_array(bpw_t *w, const uint8_t *refs, uint8_t count) {
+	uint8_t id = bpw_begin_obj(w);
+	if (w->err || count >= 15 || w->pos + 1 + count > w->cap) {
+		w->err = true;
+		return id;
+	}
+	w->out[w->pos++] = (uint8_t)(0xA0 | count);
+	memcpy(w->out + w->pos, refs, count);
+	w->pos += count;
+	return id;
+}
+
+static uint8_t bpw_dict(bpw_t *w, const uint8_t *krefs, const uint8_t *vrefs, uint8_t count) {
+	uint8_t id = bpw_begin_obj(w);
+	if (w->err) {
+		return id;
+	}
+	if (count < 15) {
+		if (w->pos + 1 + count * 2 > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = (uint8_t)(0xD0 | count);
+	} else {
+		if (w->pos + 3 + count * 2 > w->cap) {
+			w->err = true;
+			return id;
+		}
+		w->out[w->pos++] = 0xDF;
+		w->out[w->pos++] = 0x10;
+		w->out[w->pos++] = count;
+	}
+	memcpy(w->out + w->pos, krefs, count);
+	w->pos += count;
+	memcpy(w->out + w->pos, vrefs, count);
+	w->pos += count;
+	return id;
+}
+
+static size_t bpw_finish(bpw_t *w, uint8_t root_id) {
+	if (w->err || w->pos + (size_t)w->nobjs * 2 + 32 > w->cap) {
+		return 0;
+	}
+	uint64_t off_start = (uint64_t)w->pos;
+	for (uint8_t i = 0; i < w->nobjs; i++) {
+		w->out[w->pos++] = (uint8_t)(w->offsets[i] >> 8);
+		w->out[w->pos++] = (uint8_t)(w->offsets[i] & 0xFF);
+	}
+	uint8_t tr[32];
+	memset(tr, 0, sizeof(tr));
+	tr[6] = 2;
+	tr[7] = 1;
+	store_be64(tr + 8, w->nobjs);
+	store_be64(tr + 16, root_id);
+	store_be64(tr + 24, off_start);
+	memcpy(w->out + w->pos, tr, 32);
+	w->pos += 32;
+	return w->pos;
+}
+
+size_t airplay_build_setup1_bplist(const char *device_id, const char *session_uuid, const char *timing_proto,
+								   uint16_t timing_port, uint8_t *out, size_t cap) {
+	bpw_t w;
+	bpw_init(&w, out, cap);
+	uint8_t kr[12], vr[12];
+	uint8_t n = 0;
+
+	kr[n] = bpw_str(&w, "deviceID");
+	vr[n] = bpw_str(&w, device_id ? device_id : "AA:BB:CC:DD:EE:FF");
+	n++;
+	kr[n] = bpw_str(&w, "macAddress");
+	vr[n] = bpw_str(&w, device_id ? device_id : "AA:BB:CC:DD:EE:FF");
+	n++;
+	kr[n] = bpw_str(&w, "model");
+	vr[n] = bpw_str(&w, "HiBy");
+	n++;
+	kr[n] = bpw_str(&w, "name");
+	vr[n] = bpw_str(&w, "HiBy");
+	n++;
+	kr[n] = bpw_str(&w, "osName");
+	vr[n] = bpw_str(&w, "Linux");
+	n++;
+	kr[n] = bpw_str(&w, "osVersion");
+	vr[n] = bpw_str(&w, "15.0");
+	n++;
+	kr[n] = bpw_str(&w, "sourceVersion");
+	vr[n] = bpw_str(&w, "366.0");
+	n++;
+	kr[n] = bpw_str(&w, "sessionUUID");
+	vr[n] = bpw_str(&w, session_uuid ? session_uuid : "");
+	n++;
+	kr[n] = bpw_str(&w, "timingProtocol");
+	vr[n] = bpw_str(&w, timing_proto ? timing_proto : "None");
+	n++;
+	if (timing_port > 0) {
+		kr[n] = bpw_str(&w, "timingPort");
+		vr[n] = bpw_uint(&w, timing_port);
+		n++;
+	}
+	kr[n] = bpw_str(&w, "isMultiSelectAirPlay");
+	vr[n] = bpw_bool(&w, false);
+	n++;
+
+	uint8_t root = bpw_dict(&w, kr, vr, n);
+	return bpw_finish(&w, root);
+}
+
+size_t airplay_build_setup2_bplist(const uint8_t shk[32], uint16_t local_ctrl_port, uint64_t stream_conn_id,
+								   uint8_t *out, size_t cap) {
+	bpw_t w;
+	bpw_init(&w, out, cap);
+	uint8_t sk[16], sv[16];
+	uint8_t sn = 0;
+
+	sk[sn] = bpw_str(&w, "type");
+	sv[sn] = bpw_uint(&w, 96);
+	sn++;
+	sk[sn] = bpw_str(&w, "ct");
+	sv[sn] = bpw_uint(&w, 2); // ALAC
+	sn++;
+	sk[sn] = bpw_str(&w, "audioFormat");
+	sv[sn] = bpw_uint(&w, 0x40000u); // 44100/16/2 ALAC
+	sn++;
+	sk[sn] = bpw_str(&w, "spf");
+	sv[sn] = bpw_uint(&w, 352);
+	sn++;
+	sk[sn] = bpw_str(&w, "sr");
+	sv[sn] = bpw_uint(&w, 44100);
+	sn++;
+	sk[sn] = bpw_str(&w, "ss");
+	sv[sn] = bpw_uint(&w, 16);
+	sn++;
+	sk[sn] = bpw_str(&w, "ch");
+	sv[sn] = bpw_uint(&w, 2);
+	sn++;
+	sk[sn] = bpw_str(&w, "shk");
+	sv[sn] = bpw_data(&w, shk, 32);
+	sn++;
+	sk[sn] = bpw_str(&w, "controlPort");
+	sv[sn] = bpw_uint(&w, local_ctrl_port);
+	sn++;
+	sk[sn] = bpw_str(&w, "latencyMin");
+	sv[sn] = bpw_uint(&w, 11025);
+	sn++;
+	sk[sn] = bpw_str(&w, "latencyMax");
+	sv[sn] = bpw_uint(&w, 88200);
+	sn++;
+	sk[sn] = bpw_str(&w, "isMedia");
+	sv[sn] = bpw_bool(&w, true);
+	sn++;
+	sk[sn] = bpw_str(&w, "supportsDynamicStreamID");
+	sv[sn] = bpw_bool(&w, false);
+	sn++;
+	sk[sn] = bpw_str(&w, "streamConnectionID");
+	sv[sn] = bpw_uint(&w, stream_conn_id ? stream_conn_id : 1);
+	sn++;
+
+	uint8_t sdict = bpw_dict(&w, sk, sv, sn);
+	uint8_t sarr = bpw_array(&w, &sdict, 1);
+	uint8_t rk = bpw_str(&w, "streams");
+	uint8_t root = bpw_dict(&w, &rk, &sarr, 1);
+	return bpw_finish(&w, root);
+}
+
+static bool bplist_dict_find_ref(const uint8_t *buf, uint64_t off_table, uint8_t off_sz, uint8_t ref_sz,
+								 uint64_t num_objs, uint64_t dict_ref, const char *want_key, uint64_t *val_ref_out) {
+	if (dict_ref >= num_objs) {
+		return false;
+	}
+	size_t p = (size_t)read_be_uint(buf + off_table + dict_ref * off_sz, off_sz);
+	if (p >= off_table) {
+		return false;
+	}
+	uint8_t m = buf[p++];
+	if ((m & 0xF0) != 0xD0) {
+		return false;
+	}
+	size_t count = 0;
+	if (!bplist_read_len(buf, (size_t)off_table, &p, m & 0x0F, &count) || p + count * 2 * ref_sz > off_table) {
+		return false;
+	}
+	size_t wlen = strlen(want_key);
+	for (size_t i = 0; i < count; i++) {
+		uint64_t kref = read_be_uint(buf + p + i * ref_sz, ref_sz);
+		if (kref >= num_objs) {
+			continue;
+		}
+		size_t kp = (size_t)read_be_uint(buf + off_table + kref * off_sz, off_sz);
+		if (kp >= off_table) {
+			continue;
+		}
+		uint8_t km = buf[kp++];
+		if ((km & 0xF0) != 0x50) {
+			continue;
+		}
+		size_t klen = 0;
+		if (!bplist_read_len(buf, (size_t)off_table, &kp, km & 0x0F, &klen) || kp + klen > off_table) {
+			continue;
+		}
+		if (klen == wlen && memcmp(buf + kp, want_key, wlen) == 0) {
+			*val_ref_out = read_be_uint(buf + p + (count + i) * ref_sz, ref_sz);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool bplist_read_uint_ref(const uint8_t *buf, uint64_t off_table, uint8_t off_sz, uint64_t num_objs,
+								 uint64_t ref, uint64_t *out) {
+	if (ref >= num_objs) {
+		return false;
+	}
+	size_t p = (size_t)read_be_uint(buf + off_table + ref * off_sz, off_sz);
+	if (p >= off_table) {
+		return false;
+	}
+	uint8_t m = buf[p++];
+	if ((m & 0xF0) != 0x10) {
+		return false;
+	}
+	uint8_t nb = (uint8_t)(1u << (m & 0x0F));
+	if (nb > 8 || p + nb > off_table) {
+		return false;
+	}
+	*out = read_be_uint(buf + p, nb);
+	return true;
+}
+
+bool airplay_parse_setup_resp(const uint8_t *body, size_t len, airplay_setup_ports_t *ports) {
+	if (!body || !ports || len < 40 || memcmp(body, "bplist00", 8) != 0) {
+		return false;
+	}
+	memset(ports, 0, sizeof(*ports));
+	const uint8_t *tr = body + len - 32;
+	uint8_t off_sz = tr[6];
+	uint8_t ref_sz = tr[7];
+	uint64_t num_objs = load_be64(tr + 8);
+	uint64_t top_obj = load_be64(tr + 16);
+	uint64_t off_table = load_be64(tr + 24);
+	if (off_sz == 0 || off_sz > 8 || ref_sz == 0 || ref_sz > 8 || num_objs == 0 || top_obj >= num_objs ||
+		off_table >= len || off_table + num_objs * off_sz > len - 32) {
+		return false;
+	}
+
+	uint64_t vref = 0, val = 0;
+	if (bplist_dict_find_ref(body, off_table, off_sz, ref_sz, num_objs, top_obj, "eventPort", &vref) &&
+		bplist_read_uint_ref(body, off_table, off_sz, num_objs, vref, &val)) {
+		ports->event_port = (uint16_t)val;
+	}
+	if (bplist_dict_find_ref(body, off_table, off_sz, ref_sz, num_objs, top_obj, "timingPort", &vref) &&
+		bplist_read_uint_ref(body, off_table, off_sz, num_objs, vref, &val)) {
+		ports->timing_port = (uint16_t)val;
+	}
+	if (bplist_dict_find_ref(body, off_table, off_sz, ref_sz, num_objs, top_obj, "streams", &vref) && vref < num_objs) {
+		size_t ap = (size_t)read_be_uint(body + off_table + vref * off_sz, off_sz);
+		if (ap < off_table) {
+			uint8_t am = body[ap++];
+			size_t acnt = 0;
+			if ((am & 0xF0) == 0xA0 && bplist_read_len(body, (size_t)off_table, &ap, am & 0x0F, &acnt) && acnt >= 1 &&
+				ap + ref_sz <= off_table) {
+				uint64_t sref = read_be_uint(body + ap, ref_sz);
+				if (bplist_dict_find_ref(body, off_table, off_sz, ref_sz, num_objs, sref, "dataPort", &vref) &&
+					bplist_read_uint_ref(body, off_table, off_sz, num_objs, vref, &val)) {
+					ports->data_port = (uint16_t)val;
+				}
+				if (bplist_dict_find_ref(body, off_table, off_sz, ref_sz, num_objs, sref, "controlPort", &vref) &&
+					bplist_read_uint_ref(body, off_table, off_sz, num_objs, vref, &val)) {
+					ports->control_port = (uint16_t)val;
+				}
+			}
+		}
+	}
+	return ports->event_port || ports->timing_port || ports->data_port || ports->control_port;
+}
+
+typedef struct {
+	uint8_t *out;
+	size_t cap;
+	size_t byte_pos;
+	uint8_t bit_pos; // 0..7 bits used in current byte
+} bitw_t;
+
+static void bitw_put(bitw_t *bw, uint32_t val, int nbits) {
+	for (int i = nbits - 1; i >= 0; i--) {
+		if (bw->byte_pos >= bw->cap) {
+			return;
+		}
+		if (bw->bit_pos == 0) {
+			bw->out[bw->byte_pos] = 0;
+		}
+		if ((val >> i) & 1u) {
+			bw->out[bw->byte_pos] |= (uint8_t)(1u << (7 - bw->bit_pos));
+		}
+		bw->bit_pos++;
+		if (bw->bit_pos == 8) {
+			bw->bit_pos = 0;
+			bw->byte_pos++;
+		}
+	}
+}
+
+size_t airplay_pack_alac_verbatim(const int16_t *pcm_stereo, int nframes, uint8_t *out, size_t cap) {
+	if (!pcm_stereo || nframes <= 0 || nframes > 352 || !out) {
+		return 0;
+	}
+	bool has_size = (nframes != 352);
+	size_t need = (size_t)((23 + (has_size ? 32 : 0) + nframes * 32 + 3 + 7) / 8);
+	if (cap < need) {
+		return 0;
+	}
+	bitw_t bw = {.out = out, .cap = cap, .byte_pos = 0, .bit_pos = 0};
+	bitw_put(&bw, 1, 3);              // ID_CPE (stereo)
+	bitw_put(&bw, 0, 4);              // element instance tag
+	bitw_put(&bw, 0, 12);             // unused
+	bitw_put(&bw, has_size ? 1 : 0, 1);
+	bitw_put(&bw, 0, 2);              // uncompressed_bytes = 0
+	bitw_put(&bw, 1, 1);              // isnotcompressed = 1 (verbatim)
+	if (has_size) {
+		bitw_put(&bw, (uint32_t)nframes, 32);
+	}
+	for (int i = 0; i < nframes; i++) {
+		bitw_put(&bw, (uint16_t)pcm_stereo[i * 2], 16);
+		bitw_put(&bw, (uint16_t)pcm_stereo[i * 2 + 1], 16);
+	}
+	bitw_put(&bw, 7, 3); // ID_END
+	return bw.byte_pos + (bw.bit_pos ? 1 : 0);
+}
+
+size_t airplay_build_rtp_packet(const uint8_t shk[32], uint16_t seq, uint32_t rtp_ts, uint32_t ssrc, bool marker,
+								uint64_t nonce_ctr, const uint8_t *payload, size_t payload_len, uint8_t *out,
+								size_t cap) {
+	if (!shk || !payload || !out || cap < 12 + payload_len + 16 + 8) {
+		return 0;
+	}
+	out[0] = 0x80;
+	out[1] = marker ? 0xE0 : 0x60; // PT=96, optional marker bit
+	out[2] = (uint8_t)(seq >> 8);
+	out[3] = (uint8_t)(seq & 0xFF);
+	out[4] = (uint8_t)(rtp_ts >> 24);
+	out[5] = (uint8_t)(rtp_ts >> 16);
+	out[6] = (uint8_t)(rtp_ts >> 8);
+	out[7] = (uint8_t)(rtp_ts & 0xFF);
+	out[8] = (uint8_t)(ssrc >> 24);
+	out[9] = (uint8_t)(ssrc >> 16);
+	out[10] = (uint8_t)(ssrc >> 8);
+	out[11] = (uint8_t)(ssrc & 0xFF);
+
+	uint8_t nonce[12];
+	make_hap_nonce(nonce_ctr, nonce);
+	ap_chacha20_poly1305_encrypt(shk, nonce, out + 4, 8, payload, payload_len, out + 12, out + 12 + payload_len);
+	memcpy(out + 12 + payload_len + 16, nonce + 4, 8);
+	return 12 + payload_len + 16 + 8;
+}
+
+void airplay_build_rtcp_sync(bool first, uint32_t rtp_now_minus_lat, uint32_t rtp_next, uint8_t out[20]) {
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	uint32_t ntp_sec = (uint32_t)((uint64_t)ts.tv_sec + 2208988800ULL);
+	uint32_t ntp_frac = (uint32_t)(((uint64_t)ts.tv_nsec << 32) / 1000000000ULL);
+
+	out[0] = first ? 0x90 : 0x80;
+	out[1] = 0xD4; // PT = 212 (Sync)
+	out[2] = 0x00;
+	out[3] = 0x07;
+	out[4] = (uint8_t)(rtp_now_minus_lat >> 24);
+	out[5] = (uint8_t)(rtp_now_minus_lat >> 16);
+	out[6] = (uint8_t)(rtp_now_minus_lat >> 8);
+	out[7] = (uint8_t)(rtp_now_minus_lat & 0xFF);
+	out[8] = (uint8_t)(ntp_sec >> 24);
+	out[9] = (uint8_t)(ntp_sec >> 16);
+	out[10] = (uint8_t)(ntp_sec >> 8);
+	out[11] = (uint8_t)(ntp_sec & 0xFF);
+	out[12] = (uint8_t)(ntp_frac >> 24);
+	out[13] = (uint8_t)(ntp_frac >> 16);
+	out[14] = (uint8_t)(ntp_frac >> 8);
+	out[15] = (uint8_t)(ntp_frac & 0xFF);
+	out[16] = (uint8_t)(rtp_next >> 24);
+	out[17] = (uint8_t)(rtp_next >> 16);
+	out[18] = (uint8_t)(rtp_next >> 8);
+	out[19] = (uint8_t)(rtp_next & 0xFF);
 }

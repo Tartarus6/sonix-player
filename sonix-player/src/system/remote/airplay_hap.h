@@ -80,7 +80,7 @@ typedef struct {
 
 void airplay_creds_generate(airplay_hap_creds_t *creds);
 
-// Persistent AirPlay HTTP/1.1 connection (plain or HAP-encrypted).
+// Persistent AirPlay HTTP/1.1 & RTSP/1.0 connection (plain or HAP-encrypted).
 typedef struct {
 	int fd;
 	bool encrypted;
@@ -90,6 +90,9 @@ typedef struct {
 	uint64_t read_ctr;
 	char host[64]; // "<ip>:<port>" for HTTP/1.1 Host header
 	char session_id[40];
+	uint32_t rtsp_cseq;
+	char dacp_id[20];
+	uint32_t active_remote;
 	uint8_t rx_buf[4096];
 	size_t rx_head;
 	size_t rx_tail;
@@ -108,6 +111,37 @@ void airplay_resp_free(airplay_http_resp_t *r);
 
 bool airplay_http_request(airplay_conn_t *c, const char *method, const char *path, const char *content_type,
 						  const char *extra_headers, const uint8_t *body, size_t body_len, airplay_http_resp_t *out);
+
+bool airplay_rtsp_request(airplay_conn_t *c, const char *method, const char *uri, const char *content_type,
+						  const char *extra_headers, const uint8_t *body, size_t body_len, airplay_http_resp_t *out);
+
+// AirPlay 2 Real-Time Audio RTSP SETUP Phase 1 & Phase 2 binary plist builders/parsers.
+size_t airplay_build_setup1_bplist(const char *device_id, const char *session_uuid, const char *timing_proto,
+								   uint16_t timing_port, uint8_t *out, size_t cap);
+size_t airplay_build_setup2_bplist(const uint8_t shk[32], uint16_t local_ctrl_port, uint64_t stream_conn_id,
+								   uint8_t *out, size_t cap);
+
+typedef struct {
+	uint16_t event_port;
+	uint16_t timing_port;
+	uint16_t data_port;
+	uint16_t control_port;
+} airplay_setup_ports_t;
+
+bool airplay_parse_setup_resp(const uint8_t *body, size_t len, airplay_setup_ports_t *ports);
+
+// AirPlay 2 audio framing: pack `nframes` (1..352) interleaved stereo S16 PCM samples
+// into an uncompressed ALAC verbatim frame (1412 bytes for 352 frames).
+size_t airplay_pack_alac_verbatim(const int16_t *pcm_stereo, int nframes, uint8_t *out, size_t cap);
+
+// Build a complete AirPlay 2 ChaCha20-Poly1305 encrypted RTP audio UDP packet:
+// [12B RTP hdr] [ciphertext] [16B Poly1305 tag] [8B LE nonce]
+size_t airplay_build_rtp_packet(const uint8_t shk[32], uint16_t seq, uint32_t rtp_ts, uint32_t ssrc, bool marker,
+								uint64_t nonce_ctr, const uint8_t *payload, size_t payload_len, uint8_t *out,
+								size_t cap);
+
+// Build a 20-byte AirPlay/RAOP RTCP Sync UDP packet.
+void airplay_build_rtcp_sync(bool first, uint32_t rtp_now_minus_lat, uint32_t rtp_next, uint8_t out[20]);
 
 // Upgrade a connection into a PTTH/1.0 reverse event channel (POST /reverse -> 101),
 // and drain/ACK any event POST pushed by the TV on it.

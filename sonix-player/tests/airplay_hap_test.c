@@ -193,6 +193,55 @@ static void test_plist(void) {
 	check(pi.has_ready && pi.ready_to_play, "XML readyToPlay == true");
 }
 
+// 8. AirPlay 2 SETUP Phase 1 & 2 bplist, response parser, ALAC verbatim & RTP AEAD
+static void test_airplay2_rtsp_and_rtp(void) {
+	printf("\n[Unit] AirPlay 2 SETUP bplist, ALAC verbatim, RTP ChaCha20-Poly1305\n");
+	uint8_t s1[512], s2[512];
+	size_t s1_len = airplay_build_setup1_bplist("AA:BB:CC:DD:EE:FF", "11111111-2222-3333-4444-555555555555", "None", 0,
+												s1, sizeof(s1));
+	check(s1_len > 100 && memcmp(s1, "bplist00", 8) == 0, "SETUP phase 1 bplist valid header");
+
+	uint8_t shk[32];
+	for (int i = 0; i < 32; i++) {
+		shk[i] = (uint8_t)(0xA0 + i);
+	}
+	size_t s2_len = airplay_build_setup2_bplist(shk, 54321, 987654321ULL, s2, sizeof(s2));
+	check(s2_len > 120 && memcmp(s2, "bplist00", 8) == 0, "SETUP phase 2 bplist valid header");
+
+	// Parse SETUP2 bplist back with airplay_parse_setup_resp (contains streams[0].controlPort == 54321)
+	airplay_setup_ports_t ports;
+	check(airplay_parse_setup_resp(s2, s2_len, &ports), "parse_setup_resp parses nested streams[0]");
+	check(ports.control_port == 54321, "parsed streams[0].controlPort == 54321");
+
+	// Pack 352 stereo PCM frames into uncompressed ALAC verbatim (exact 1412 bytes)
+	int16_t pcm[352 * 2];
+	for (int i = 0; i < 352; i++) {
+		pcm[i * 2] = (int16_t)(i * 10 - 1700);
+		pcm[i * 2 + 1] = (int16_t)(-i * 10 + 1700);
+	}
+	uint8_t alac[1424];
+	size_t alen = airplay_pack_alac_verbatim(pcm, 352, alac, sizeof(alac));
+	check(alen == 1412, "352-frame ALAC verbatim length == 1412 bytes");
+	check(alac[0] == 0x20 && alac[1] == 0x00 && (alac[2] & 0xFE) == 0x02, "ALAC verbatim 23-bit header matches spec");
+
+	// Encrypt RTP audio packet & verify ChaCha20-Poly1305 AEAD decrypt with AAD = hdr[4..11]
+	uint8_t rtp[12 + 1424 + 16 + 8];
+	size_t rlen = airplay_build_rtp_packet(shk, 42, 11025, 0x12345678u, true, 7, alac, alen, rtp, sizeof(rtp));
+	check(rlen == 12 + alen + 16 + 8, "RTP packet size == 12 + alen + 24");
+	check(rtp[0] == 0x80 && rtp[1] == 0xE0 && rtp[2] == 0 && rtp[3] == 42, "RTP header marker + seq ok");
+
+	uint8_t nonce12[12] = {0, 0, 0, 0};
+	memcpy(nonce12 + 4, rtp + rlen - 8, 8);
+	uint8_t dec[1424];
+	check(ap_chacha20_poly1305_decrypt(shk, nonce12, rtp + 4, 8, rtp + 12, alen, rtp + 12 + alen, dec),
+		  "RTP AEAD decrypt verifies tag with AAD=hdr[4..11] & trailing 8B nonce");
+	check(memcmp(dec, alac, alen) == 0, "decrypted RTP payload matches ALAC frame exactly");
+
+	uint8_t sync[20];
+	airplay_build_rtcp_sync(true, 11025, 22050, sync);
+	check(sync[0] == 0x90 && sync[1] == 0xD4 && sync[3] == 0x07, "RTCP Sync packet header ok");
+}
+
 int main(void) {
 	printf("=== airplay_hap unit tests ===\n");
 	test_sha512();
@@ -202,6 +251,7 @@ int main(void) {
 	test_tlv8();
 	test_srp_and_hkdf();
 	test_plist();
+	test_airplay2_rtsp_and_rtp();
 	printf("\n=== Results: %d passed, %d failed ===\n", passed, failed);
 	return failed ? 1 : 0;
 }
