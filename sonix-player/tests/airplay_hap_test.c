@@ -64,13 +64,62 @@ static void test_chacha20_poly1305(void) {
 	check(ap_chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct, pt_len, tag, dec), "decrypt returns true");
 	check(memcmp(dec, pt, pt_len) == 0, "decrypted plaintext matches");
 
-	// Tamper tag -> must fail
 	tag[0] ^= 0x01;
-	check(!ap_chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct, pt_len, tag, dec),
-		  "tampered tag rejected");
+	check(!ap_chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct, pt_len, tag, dec), "tampered tag rejected");
 }
 
-// 3. TLV8 fragmentation (>255 bytes)
+// 3. RFC 7748 Section 6.1 X25519 Diffie-Hellman test vector
+static void test_x25519(void) {
+	printf("\n[Unit] RFC 7748 X25519 DH vector\n");
+	uint8_t a_sk[32], a_pk_exp[32], b_sk[32], b_pk_exp[32], shared_exp[32];
+	hex_to_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", a_sk, 32);
+	hex_to_bytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", a_pk_exp, 32);
+	hex_to_bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", b_sk, 32);
+	hex_to_bytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", b_pk_exp, 32);
+	hex_to_bytes("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", shared_exp, 32);
+
+	uint8_t a_pk[32], b_pk[32], s1[32], s2[32];
+	ap_x25519_base(a_pk, a_sk);
+	ap_x25519_base(b_pk, b_sk);
+	ap_x25519(s1, a_sk, b_pk);
+	ap_x25519(s2, b_sk, a_pk);
+
+	check(memcmp(a_pk, a_pk_exp, 32) == 0, "Alice X25519 public key matches RFC 7748");
+	check(memcmp(b_pk, b_pk_exp, 32) == 0, "Bob X25519 public key matches RFC 7748");
+	check(memcmp(s1, shared_exp, 32) == 0, "Alice X25519 shared secret matches RFC 7748");
+	check(memcmp(s2, shared_exp, 32) == 0, "Bob X25519 shared secret matches RFC 7748");
+}
+
+// 4. RFC 8032 Section 7.1 Ed25519 test vectors (TV1 empty msg, TV3 2-byte msg)
+static void test_ed25519(void) {
+	printf("\n[Unit] RFC 8032 Ed25519 sign vectors\n");
+	// TV1: empty message
+	uint8_t seed1[32], pk1_exp[32], sig1_exp[64], pk1[32], sig1[64];
+	hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed1, 32);
+	hex_to_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", pk1_exp, 32);
+	hex_to_bytes("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+				 "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+				 sig1_exp, 64);
+	ap_ed25519_publickey(pk1, seed1);
+	ap_ed25519_sign(sig1, NULL, 0, seed1, pk1);
+	check(memcmp(pk1, pk1_exp, 32) == 0, "Ed25519 TV1 public key matches RFC 8032");
+	check(memcmp(sig1, sig1_exp, 64) == 0, "Ed25519 TV1 signature matches RFC 8032");
+
+	// TV3: 2-byte message 0xaf82
+	uint8_t seed3[32], pk3_exp[32], sig3_exp[64], pk3[32], sig3[64];
+	uint8_t msg3[2] = {0xaf, 0x82};
+	hex_to_bytes("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", seed3, 32);
+	hex_to_bytes("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", pk3_exp, 32);
+	hex_to_bytes("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+				 "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+				 sig3_exp, 64);
+	ap_ed25519_publickey(pk3, seed3);
+	ap_ed25519_sign(sig3, msg3, sizeof(msg3), seed3, pk3);
+	check(memcmp(pk3, pk3_exp, 32) == 0, "Ed25519 TV3 public key matches RFC 8032");
+	check(memcmp(sig3, sig3_exp, 64) == 0, "Ed25519 TV3 signature matches RFC 8032");
+}
+
+// 5. TLV8 fragmentation (>255 bytes)
 static void test_tlv8(void) {
 	printf("\n[Unit] HAP TLV8 multi-fragment encode/decode\n");
 	uint8_t big[384];
@@ -90,11 +139,10 @@ static void test_tlv8(void) {
 	check(out_len == 384 && memcmp(out, big, 384) == 0, "reassembled 384-byte key exact match");
 }
 
-// 4. HAP SRP-6a 3072-bit client computation + HKDF control keys
+// 6. HAP SRP-6a 3072-bit client computation + HKDF control keys
 static void test_srp_and_hkdf(void) {
 	printf("\n[Unit] HAP SRP-6a 3072-bit & HKDF control keys\n");
 	uint8_t salt[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-	// Non-zero server B (g^1 mod N = 5 is valid non-zero mod N for sanity test)
 	uint8_t server_B[1] = {5};
 	uint8_t priv_a[32];
 	memset(priv_a, 0x42, sizeof(priv_a));
@@ -108,22 +156,20 @@ static void test_srp_and_hkdf(void) {
 	check(memcmp(r1.proof_M1, r2.proof_M1, 64) == 0 && memcmp(r1.session_key, r2.session_key, 64) == 0,
 		  "SRP-6a output is deterministic");
 
-	// Different PIN must yield different M1 and session_key
 	ap_srp_result_t r3;
 	check(ap_srp_client_compute("1234", salt, sizeof(salt), server_B, sizeof(server_B), priv_a, &r3),
 		  "SRP-6a compute succeeds for 4-digit PIN 1234");
 	check(memcmp(r1.proof_M1, r3.proof_M1, 64) != 0, "different PIN yields different proof_M1");
 
-	// B == 0 must be rejected
 	uint8_t zero_B[1] = {0};
 	check(!ap_srp_client_compute("3939", salt, sizeof(salt), zero_B, 1, priv_a, &r3), "B=0 rejected");
 
 	uint8_t wk[32], rk[32];
-	ap_hap_derive_control_keys(r1.session_key, wk, rk);
+	ap_hap_derive_control_keys(r1.session_key, 64, wk, rk);
 	check(memcmp(wk, rk, 32) != 0, "HKDF write_key and read_key differ");
 }
 
-// 5. Binary plist builder + XML & bplist playback-info parser
+// 7. Binary plist builder + XML & bplist playback-info parser
 static void test_plist(void) {
 	printf("\n[Unit] AirPlay bplist00 & XML playback-info\n");
 	uint8_t bp[512];
@@ -151,6 +197,8 @@ int main(void) {
 	printf("=== airplay_hap unit tests ===\n");
 	test_sha512();
 	test_chacha20_poly1305();
+	test_x25519();
+	test_ed25519();
 	test_tlv8();
 	test_srp_and_hkdf();
 	test_plist();

@@ -260,20 +260,20 @@ bool ap_hkdf_sha512(const uint8_t *ikm, size_t ikm_len, const uint8_t *salt, siz
 
 static inline uint32_t rotl32(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
 
-#define QR(a, b, c, d)            \
-	do {                          \
-		a += b;                   \
-		d ^= a;                   \
-		d = rotl32(d, 16);        \
-		c += d;                   \
-		b ^= c;                   \
-		b = rotl32(b, 12);        \
-		a += b;                   \
-		d ^= a;                   \
-		d = rotl32(d, 8);         \
-		c += d;                   \
-		b ^= c;                   \
-		b = rotl32(b, 7);         \
+#define QR(a, b, c, d)     \
+	do {                   \
+		a += b;            \
+		d ^= a;            \
+		d = rotl32(d, 16); \
+		c += d;            \
+		b ^= c;            \
+		b = rotl32(b, 12); \
+		a += b;            \
+		d ^= a;            \
+		d = rotl32(d, 8);  \
+		c += d;            \
+		b ^= c;            \
+		b = rotl32(b, 7);  \
 	} while (0)
 
 static void chacha20_block(const uint8_t key[32], uint32_t counter, const uint8_t nonce[12], uint8_t out[64]) {
@@ -326,7 +326,6 @@ static void chacha20_xor(const uint8_t key[32], uint32_t counter, const uint8_t 
 	}
 }
 
-// Poly1305 (5x26-bit limbs, Donna-style, safe on 32-bit MIPS & 64-bit x86).
 typedef struct {
 	uint32_t r[5];
 	uint32_t h[5];
@@ -568,6 +567,327 @@ bool ap_chacha20_poly1305_decrypt(const uint8_t key[32], const uint8_t nonce[12]
 }
 
 // ---------------------------------------------------------------------------
+// Curve25519 (X25519 RFC 7748) & Ed25519 (RFC 8032) - TweetNaCl-style gf[16]
+// ---------------------------------------------------------------------------
+
+typedef int64_t gf[16];
+
+static const gf GF_0 = {0};
+static const gf GF_1 = {1};
+static const gf GF_121665 = {0xDB41, 1};
+static const gf ED_D2 = {0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+						 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406};
+static const gf ED_X = {0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+						0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169};
+static const gf ED_Y = {0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+						0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666};
+
+static void gf_set(gf o, const gf a) {
+	for (int i = 0; i < 16; i++) {
+		o[i] = a[i];
+	}
+}
+
+static void gf_car(gf o) {
+	for (int i = 0; i < 16; i++) {
+		o[i] += (1LL << 16);
+		int64_t c = o[i] >> 16;
+		o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
+		o[i] -= c << 16;
+	}
+}
+
+static void gf_sel(gf p, gf q, int b) {
+	int64_t c = ~(b - 1);
+	for (int i = 0; i < 16; i++) {
+		int64_t t = c & (p[i] ^ q[i]);
+		p[i] ^= t;
+		q[i] ^= t;
+	}
+}
+
+static void gf_pack(uint8_t o[32], const gf n) {
+	gf m, t;
+	gf_set(t, n);
+	gf_car(t);
+	gf_car(t);
+	gf_car(t);
+	for (int j = 0; j < 2; j++) {
+		m[0] = t[0] - 0xffed;
+		for (int i = 1; i < 15; i++) {
+			m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+			m[i - 1] &= 0xffff;
+		}
+		m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+		int b = (int)((m[15] >> 16) & 1);
+		m[14] &= 0xffff;
+		gf_sel(t, m, 1 - b);
+	}
+	for (int i = 0; i < 16; i++) {
+		o[2 * i] = (uint8_t)(t[i] & 0xff);
+		o[2 * i + 1] = (uint8_t)(t[i] >> 8);
+	}
+}
+
+static void gf_unpack(gf o, const uint8_t n[32]) {
+	for (int i = 0; i < 16; i++) {
+		o[i] = (int64_t)n[2 * i] + ((int64_t)n[2 * i + 1] << 8);
+	}
+	o[15] &= 0x7fff;
+}
+
+static void gf_add(gf o, const gf a, const gf b) {
+	for (int i = 0; i < 16; i++) {
+		o[i] = a[i] + b[i];
+	}
+}
+
+static void gf_sub(gf o, const gf a, const gf b) {
+	for (int i = 0; i < 16; i++) {
+		o[i] = a[i] - b[i];
+	}
+}
+
+static void gf_mul(gf o, const gf a, const gf b) {
+	int64_t t[31];
+	memset(t, 0, sizeof(t));
+	for (int i = 0; i < 16; i++) {
+		for (int j = 0; j < 16; j++) {
+			t[i + j] += a[i] * b[j];
+		}
+	}
+	for (int i = 0; i < 15; i++) {
+		t[i] += 38 * t[i + 16];
+	}
+	for (int i = 0; i < 16; i++) {
+		o[i] = t[i];
+	}
+	gf_car(o);
+	gf_car(o);
+}
+
+static void gf_sq(gf o, const gf a) { gf_mul(o, a, a); }
+
+static void gf_inv(gf o, const gf i) {
+	gf c;
+	gf_set(c, i);
+	for (int a = 253; a >= 0; a--) {
+		gf_sq(c, c);
+		if (a != 2 && a != 4) {
+			gf_mul(c, c, i);
+		}
+	}
+	gf_set(o, c);
+}
+
+void ap_x25519(uint8_t q[32], const uint8_t n[32], const uint8_t p[32]) {
+	uint8_t z[32];
+	memcpy(z, n, 32);
+	z[31] = (uint8_t)((z[31] & 127) | 64);
+	z[0] &= 248;
+
+	gf x, a, b, c, d, e, f;
+	gf_unpack(x, p);
+	gf_set(a, GF_1);
+	gf_set(b, x);
+	gf_set(c, GF_0);
+	gf_set(d, GF_1);
+
+	for (int i = 254; i >= 0; i--) {
+		int r = (z[i >> 3] >> (i & 7)) & 1;
+		gf_sel(a, b, r);
+		gf_sel(c, d, r);
+		gf_add(e, a, c);
+		gf_sub(a, a, c);
+		gf_add(c, b, d);
+		gf_sub(b, b, d);
+		gf_sq(d, e);
+		gf_sq(f, a);
+		gf_mul(a, c, a);
+		gf_mul(c, b, e);
+		gf_add(e, a, c);
+		gf_sub(a, a, c);
+		gf_sq(b, a);
+		gf_sub(c, d, f);
+		gf_mul(a, c, GF_121665);
+		gf_add(a, a, d);
+		gf_mul(c, c, a);
+		gf_mul(a, d, f);
+		gf_mul(d, b, x);
+		gf_sq(b, e);
+		gf_sel(a, b, r);
+		gf_sel(c, d, r);
+	}
+	gf_inv(c, c);
+	gf_mul(a, a, c);
+	gf_pack(q, a);
+}
+
+void ap_x25519_base(uint8_t pk[32], const uint8_t sk[32]) {
+	static const uint8_t BASE9[32] = {9};
+	ap_x25519(pk, sk, BASE9);
+}
+
+static void ed_add(gf p[4], gf q[4]) {
+	gf a, b, c, d, t, e, f, g, h;
+	gf_sub(a, p[1], p[0]);
+	gf_sub(t, q[1], q[0]);
+	gf_mul(a, a, t);
+	gf_add(b, p[0], p[1]);
+	gf_add(t, q[0], q[1]);
+	gf_mul(b, b, t);
+	gf_mul(c, p[3], q[3]);
+	gf_mul(c, c, ED_D2);
+	gf_mul(d, p[2], q[2]);
+	gf_add(d, d, d);
+	gf_sub(e, b, a);
+	gf_sub(f, d, c);
+	gf_add(g, d, c);
+	gf_add(h, b, a);
+	gf_mul(p[0], e, f);
+	gf_mul(p[1], h, g);
+	gf_mul(p[2], g, f);
+	gf_mul(p[3], e, h);
+}
+
+static void ed_cswap(gf p[4], gf q[4], int b) {
+	for (int i = 0; i < 4; i++) {
+		gf_sel(p[i], q[i], b);
+	}
+}
+
+static void ed_pack(uint8_t r[32], gf p[4]) {
+	gf tx, ty, zi;
+	gf_inv(zi, p[2]);
+	gf_mul(tx, p[0], zi);
+	gf_mul(ty, p[1], zi);
+	gf_pack(r, ty);
+	uint8_t xb[32];
+	gf_pack(xb, tx);
+	r[31] ^= (uint8_t)((xb[0] & 1) << 7);
+}
+
+static void ed_scalarmult(gf p[4], gf q[4], const uint8_t s[32]) {
+	gf_set(p[0], GF_0);
+	gf_set(p[1], GF_1);
+	gf_set(p[2], GF_1);
+	gf_set(p[3], GF_0);
+	for (int i = 255; i >= 0; i--) {
+		int b = (s[i / 8] >> (i & 7)) & 1;
+		ed_cswap(p, q, b);
+		ed_add(q, p);
+		ed_add(p, p);
+		ed_cswap(p, q, b);
+	}
+}
+
+static void ed_scalarbase(gf p[4], const uint8_t s[32]) {
+	gf q[4];
+	gf_set(q[0], ED_X);
+	gf_set(q[1], ED_Y);
+	gf_set(q[2], GF_1);
+	gf_mul(q[3], ED_X, ED_Y);
+	ed_scalarmult(p, q, s);
+}
+
+static const uint64_t ED_L[32] = {
+	0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+	0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0x10,
+};
+
+static void ed_modL(uint8_t r[32], int64_t x[64]) {
+	for (int i = 63; i >= 32; i--) {
+		int64_t carry = 0;
+		int j;
+		for (j = i - 32; j < i - 12; j++) {
+			x[j] += carry - 16 * x[i] * (int64_t)ED_L[j - (i - 32)];
+			carry = (x[j] + 128) >> 8;
+			x[j] -= carry << 8;
+		}
+		x[j] += carry;
+		x[i] = 0;
+	}
+	int64_t carry = 0;
+	for (int j = 0; j < 32; j++) {
+		x[j] += carry - (x[31] >> 4) * (int64_t)ED_L[j];
+		carry = x[j] >> 8;
+		x[j] &= 255;
+	}
+	for (int j = 0; j < 32; j++) {
+		x[j] -= carry * (int64_t)ED_L[j];
+	}
+	for (int i = 0; i < 32; i++) {
+		x[i + 1] += x[i] >> 8;
+		r[i] = (uint8_t)(x[i] & 255);
+	}
+}
+
+static void ed_reduce(uint8_t r[64]) {
+	int64_t x[64];
+	for (int i = 0; i < 64; i++) {
+		x[i] = (int64_t)r[i];
+	}
+	memset(r, 0, 64);
+	ed_modL(r, x);
+}
+
+void ap_ed25519_publickey(uint8_t pk[32], const uint8_t seed[32]) {
+	uint8_t d[64];
+	ap_sha512(seed, 32, d);
+	d[0] &= 248;
+	d[31] &= 63;
+	d[31] |= 64;
+	gf p[4];
+	ed_scalarbase(p, d);
+	ed_pack(pk, p);
+}
+
+void ap_ed25519_sign(uint8_t sig[64], const uint8_t *msg, size_t msg_len, const uint8_t seed[32],
+					 const uint8_t pk[32]) {
+	uint8_t d[64];
+	ap_sha512(seed, 32, d);
+	d[0] &= 248;
+	d[31] &= 63;
+	d[31] |= 64;
+
+	uint8_t r[64];
+	sha512_ctx_t ctx;
+	sha512_init(&ctx);
+	sha512_update(&ctx, d + 32, 32);
+	if (msg && msg_len > 0) {
+		sha512_update(&ctx, msg, msg_len);
+	}
+	sha512_final(&ctx, r);
+	ed_reduce(r);
+
+	gf p[4];
+	ed_scalarbase(p, r);
+	ed_pack(sig, p);
+
+	uint8_t h[64];
+	sha512_init(&ctx);
+	sha512_update(&ctx, sig, 32);
+	sha512_update(&ctx, pk, 32);
+	if (msg && msg_len > 0) {
+		sha512_update(&ctx, msg, msg_len);
+	}
+	sha512_final(&ctx, h);
+	ed_reduce(h);
+
+	int64_t x[64];
+	memset(x, 0, sizeof(x));
+	for (int i = 0; i < 32; i++) {
+		x[i] = (int64_t)r[i];
+	}
+	for (int i = 0; i < 32; i++) {
+		for (int j = 0; j < 32; j++) {
+			x[i + j] += (int64_t)h[i] * (int64_t)d[j];
+		}
+	}
+	ed_modL(sig + 32, x);
+}
+
+// ---------------------------------------------------------------------------
 // HAP TLV8 encode / decode
 // ---------------------------------------------------------------------------
 
@@ -625,7 +945,7 @@ bool ap_tlv_find(const uint8_t *tlv, size_t tlv_len, uint8_t tag, uint8_t *out, 
 			}
 			w += l;
 		} else if (found) {
-			break; // TLV8 fragments for one item are contiguous
+			break;
 		}
 		i += l;
 	}
@@ -768,6 +1088,31 @@ static bool fill_random(uint8_t *out, size_t len) {
 	return true;
 }
 
+void airplay_creds_generate(airplay_hap_creds_t *creds) {
+	if (!creds) {
+		return;
+	}
+	memset(creds, 0, sizeof(*creds));
+	uint8_t u[16];
+	if (!fill_random(u, sizeof(u))) {
+		for (int i = 0; i < 16; i++) {
+			u[i] = (uint8_t)(i * 29 + 7);
+		}
+	}
+	u[6] = (uint8_t)((u[6] & 0x0F) | 0x40);
+	u[8] = (uint8_t)((u[8] & 0x3F) | 0x80);
+	snprintf(creds->client_id, sizeof(creds->client_id),
+			 "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1], u[2], u[3], u[4], u[5],
+			 u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+	if (!fill_random(creds->client_seed, 32)) {
+		for (int i = 0; i < 32; i++) {
+			creds->client_seed[i] = (uint8_t)(i * 17 + 3);
+		}
+	}
+	ap_ed25519_publickey(creds->client_pk, creds->client_seed);
+	creds->valid = true;
+}
+
 bool ap_srp_client_compute(const char *pin, const uint8_t *salt, size_t salt_len, const uint8_t *server_B,
 						   size_t server_B_len, const uint8_t *priv_a_32, ap_srp_result_t *res) {
 	if (!pin || !salt || salt_len == 0 || !server_B || server_B_len == 0 || server_B_len > 384 || !res) {
@@ -806,12 +1151,10 @@ bool ap_srp_client_compute(const char *pin, const uint8_t *salt, size_t salt_len
 	}
 	bnapi.BN_set_word(bn_g, 5);
 
-	// Reject B mod N == 0 (RFC 5054 security requirement).
 	if (!bnapi.BN_div(NULL, bn_BmodN, bn_B, bn_N, ctx) || bnapi.BN_is_zero(bn_BmodN)) {
 		goto cleanup;
 	}
 
-	// A = g^a mod N
 	if (!bnapi.BN_mod_exp(bn_A, bn_g, bn_a, bn_N, ctx)) {
 		goto cleanup;
 	}
@@ -872,7 +1215,6 @@ bool ap_srp_client_compute(const char *pin, const uint8_t *salt, size_t salt_len
 		goto cleanup;
 	}
 
-	// K = SHA512(minimal(S))
 	uint8_t S_min[384];
 	int S_len = bnapi.BN_bn2bin(bn_S, S_min);
 	if (S_len <= 0 || S_len > 384) {
@@ -936,21 +1278,24 @@ cleanup:
 	return ok;
 }
 
-void ap_hap_derive_control_keys(const uint8_t session_key[64], uint8_t write_key[32], uint8_t read_key[32]) {
+void ap_hap_derive_control_keys(const uint8_t *secret, size_t secret_len, uint8_t write_key[32], uint8_t read_key[32]) {
 	static const uint8_t salt[] = "Control-Salt";
 	static const uint8_t winfo[] = "Control-Write-Encryption-Key";
 	static const uint8_t rinfo[] = "Control-Read-Encryption-Key";
-	ap_hkdf_sha512(session_key, 64, salt, sizeof(salt) - 1, winfo, sizeof(winfo) - 1, write_key, 32);
-	ap_hkdf_sha512(session_key, 64, salt, sizeof(salt) - 1, rinfo, sizeof(rinfo) - 1, read_key, 32);
+	ap_hkdf_sha512(secret, secret_len, salt, sizeof(salt) - 1, winfo, sizeof(winfo) - 1, write_key, 32);
+	ap_hkdf_sha512(secret, secret_len, salt, sizeof(salt) - 1, rinfo, sizeof(rinfo) - 1, read_key, 32);
 }
 
 // ---------------------------------------------------------------------------
 // HAP Encrypted Socket Framing + HTTP/1.1 Request/Response
 // ---------------------------------------------------------------------------
 
-void airplay_conn_init(airplay_conn_t *c, int fd, const char *session_id) {
+void airplay_conn_init(airplay_conn_t *c, int fd, const char *ip, uint16_t port, const char *session_id) {
 	memset(c, 0, sizeof(*c));
 	c->fd = fd;
+	if (ip && ip[0]) {
+		snprintf(c->host, sizeof(c->host), "%.48s:%u", ip, (unsigned)port);
+	}
 	if (session_id) {
 		snprintf(c->session_id, sizeof(c->session_id), "%s", session_id);
 	}
@@ -1066,7 +1411,6 @@ static bool conn_fill_rx(airplay_conn_t *c) {
 		}
 	}
 
-	// Encrypted HAP frame: 2-byte LE length + ciphertext[len] + 16-byte Poly1305 tag.
 	uint8_t hdr[2];
 	if (!raw_recv_exact(c->fd, hdr, 2)) {
 		return false;
@@ -1146,20 +1490,28 @@ bool airplay_http_request(airplay_conn_t *c, const char *method, const char *pat
 		memset(out, 0, sizeof(*out));
 	}
 
+	bool has_conn_hdr = extra_headers && strcasestr(extra_headers, "Connection:") != NULL;
+	bool send_clen = (body_len > 0 || strcasecmp(method, "POST") == 0);
+	char clen_hdr[48] = "";
+	if (send_clen) {
+		snprintf(clen_hdr, sizeof(clen_hdr), "Content-Length: %zu\r\n", body_len);
+	}
 	char hdr[1024];
 	int hl = snprintf(hdr, sizeof(hdr),
 					  "%s %s HTTP/1.1\r\n"
+					  "%s%s%s"
 					  "User-Agent: AirPlay/320.20\r\n"
 					  "X-Apple-Client-Name: HiBy\r\n"
 					  "%s%s%s"
 					  "%s%s%s"
 					  "%s"
-					  "Content-Length: %zu\r\n"
-					  "Connection: keep-alive\r\n\r\n",
-					  method, path, c->session_id[0] ? "X-Apple-Session-ID: " : "",
-					  c->session_id[0] ? c->session_id : "", c->session_id[0] ? "\r\n" : "",
-					  content_type ? "Content-Type: " : "", content_type ? content_type : "",
-					  content_type ? "\r\n" : "", extra_headers ? extra_headers : "", body_len);
+					  "%s"
+					  "%s\r\n",
+					  method, path, c->host[0] ? "Host: " : "", c->host[0] ? c->host : "", c->host[0] ? "\r\n" : "",
+					  c->session_id[0] ? "X-Apple-Session-ID: " : "", c->session_id[0] ? c->session_id : "",
+					  c->session_id[0] ? "\r\n" : "", content_type ? "Content-Type: " : "",
+					  content_type ? content_type : "", content_type ? "\r\n" : "", extra_headers ? extra_headers : "",
+					  clen_hdr, has_conn_hdr ? "" : "Connection: keep-alive\r\n");
 	if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
 		return false;
 	}
@@ -1172,7 +1524,6 @@ bool airplay_http_request(airplay_conn_t *c, const char *method, const char *pat
 		}
 	}
 
-	// Read status line (HTTP/1.1 or RTSP/1.0).
 	char line[512];
 	if (!conn_read_line(c, line, sizeof(line))) {
 		return false;
@@ -1225,7 +1576,6 @@ bool airplay_http_request(airplay_conn_t *c, const char *method, const char *pat
 			}
 			unsigned long csz = strtoul(line, NULL, 16);
 			if (csz == 0) {
-				// Read trailing empty line.
 				while (conn_read_line(c, line, sizeof(line)) && line[0] != '\0') {
 				}
 				break;
@@ -1248,7 +1598,6 @@ bool airplay_http_request(airplay_conn_t *c, const char *method, const char *pat
 				return false;
 			}
 			rlen += csz;
-			// Consume CRLF after chunk.
 			conn_read_line(c, line, sizeof(line));
 		}
 		rbuf[rlen] = '\0';
@@ -1279,8 +1628,61 @@ bool airplay_http_request(airplay_conn_t *c, const char *method, const char *pat
 	return true;
 }
 
+bool airplay_start_reverse(airplay_conn_t *c, int *http_status) {
+	airplay_http_resp_t r;
+	if (!airplay_http_request(c, "POST", "/reverse", NULL,
+							  "Upgrade: PTTH/1.0\r\n"
+							  "Connection: Upgrade\r\n"
+							  "X-Apple-Purpose: event\r\n",
+							  NULL, 0, &r)) {
+		return false;
+	}
+	if (http_status) {
+		*http_status = r.status;
+	}
+	bool ok = (r.status == 101 || (r.status >= 200 && r.status < 300));
+	airplay_resp_free(&r);
+	return ok;
+}
+
+bool airplay_handle_reverse_event(airplay_conn_t *c) {
+	if (!c || c->fd < 0) {
+		return false;
+	}
+	char line[512];
+	if (!conn_read_line(c, line, sizeof(line))) {
+		return false;
+	}
+	long long clen = 0;
+	for (;;) {
+		if (!conn_read_line(c, line, sizeof(line))) {
+			return false;
+		}
+		if (line[0] == '\0') {
+			break;
+		}
+		if (strncasecmp(line, "Content-Length:", 15) == 0) {
+			clen = strtoll(line + 15, NULL, 10);
+		}
+	}
+	if (clen > 0 && clen < 262144) {
+		uint8_t *discard = malloc((size_t)clen);
+		if (!discard) {
+			return false;
+		}
+		bool ok = conn_read_exact(c, discard, (size_t)clen);
+		free(discard);
+		if (!ok) {
+			return false;
+		}
+	}
+	static const char ACK[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+	return conn_send(c, (const uint8_t *)ACK, sizeof(ACK) - 1);
+}
+
 // ---------------------------------------------------------------------------
-// HAP Pair-Pin-Start & Transient Pair-Setup (M1..M4)
+// HAP Pair-Pin-Start, Transient Pair-Setup, Full Pair-Setup (M1..M6),
+// and Pair-Verify (M1..M4)
 // ---------------------------------------------------------------------------
 
 bool airplay_pair_pin_start(airplay_conn_t *c, int *http_status) {
@@ -1296,26 +1698,28 @@ bool airplay_pair_pin_start(airplay_conn_t *c, int *http_status) {
 	return ok;
 }
 
-bool airplay_hap_pair_transient(airplay_conn_t *c, const char *pin, int *http_status, uint8_t *tlv_error) {
+static bool hap_pair_setup_srp(airplay_conn_t *c, const char *pin, bool transient, ap_srp_result_t *srp_out,
+							   int *http_status, uint8_t *tlv_error) {
 	if (http_status) {
 		*http_status = 0;
 	}
 	if (tlv_error) {
 		*tlv_error = 0;
 	}
-	if (!c || !pin || !pin[0]) {
+	if (!c || !pin || !pin[0] || !srp_out) {
 		return false;
 	}
 
-	// M1: Method=0x00, State=0x01, Flags=0x00000010 (Transient)
 	uint8_t m1[64];
 	size_t m1_len = 0;
 	uint8_t method = 0x00;
 	uint8_t state1 = 0x01;
-	uint8_t flags[4] = {0x10, 0x00, 0x00, 0x00};
 	ap_tlv_append(m1, sizeof(m1), &m1_len, HAP_TLV_METHOD, &method, 1);
 	ap_tlv_append(m1, sizeof(m1), &m1_len, HAP_TLV_STATE, &state1, 1);
-	ap_tlv_append(m1, sizeof(m1), &m1_len, HAP_TLV_FLAGS, flags, 4);
+	if (transient) {
+		uint8_t flags[4] = {0x10, 0x00, 0x00, 0x00};
+		ap_tlv_append(m1, sizeof(m1), &m1_len, HAP_TLV_FLAGS, flags, 4);
+	}
 
 	airplay_http_resp_t r2;
 	if (!airplay_http_request(c, "POST", "/pair-setup", "application/octet-stream", "X-Apple-HKP: 3\r\n", m1, m1_len,
@@ -1349,18 +1753,16 @@ bool airplay_hap_pair_transient(airplay_conn_t *c, const char *pin, int *http_st
 	}
 	airplay_resp_free(&r2);
 
-	ap_srp_result_t srp;
-	if (!ap_srp_client_compute(pin, salt, salt_len, server_B, B_len, NULL, &srp)) {
+	if (!ap_srp_client_compute(pin, salt, salt_len, server_B, B_len, NULL, srp_out)) {
 		return false;
 	}
 
-	// M3: State=0x03, PublicKey=A, Proof=M1
 	uint8_t m3[512];
 	size_t m3_len = 0;
 	uint8_t state3 = 0x03;
 	ap_tlv_append(m3, sizeof(m3), &m3_len, HAP_TLV_STATE, &state3, 1);
-	ap_tlv_append(m3, sizeof(m3), &m3_len, HAP_TLV_PUBLIC_KEY, srp.pub_A, srp.pub_A_len);
-	ap_tlv_append(m3, sizeof(m3), &m3_len, HAP_TLV_PROOF, srp.proof_M1, 64);
+	ap_tlv_append(m3, sizeof(m3), &m3_len, HAP_TLV_PUBLIC_KEY, srp_out->pub_A, srp_out->pub_A_len);
+	ap_tlv_append(m3, sizeof(m3), &m3_len, HAP_TLV_PROOF, srp_out->proof_M1, 64);
 
 	airplay_http_resp_t r4;
 	if (!airplay_http_request(c, "POST", "/pair-setup", "application/octet-stream", "X-Apple-HKP: 3\r\n", m3, m3_len,
@@ -1393,14 +1795,238 @@ bool airplay_hap_pair_transient(airplay_conn_t *c, const char *pin, int *http_st
 
 	uint8_t diff = 0;
 	for (int i = 0; i < 64; i++) {
-		diff |= server_M2[i] ^ srp.expect_M2[i];
+		diff |= server_M2[i] ^ srp_out->expect_M2[i];
 	}
-	if (diff != 0) {
+	return diff == 0;
+}
+
+bool airplay_hap_pair_transient(airplay_conn_t *c, const char *pin, int *http_status, uint8_t *tlv_error) {
+	ap_srp_result_t srp;
+	if (!hap_pair_setup_srp(c, pin, true, &srp, http_status, tlv_error)) {
+		return false;
+	}
+	uint8_t wkey[32], rkey[32];
+	ap_hap_derive_control_keys(srp.session_key, 64, wkey, rkey);
+	airplay_conn_enable_encryption(c, wkey, rkey);
+	return true;
+}
+
+bool airplay_hap_pair_setup_full(airplay_conn_t *c, const char *pin, airplay_hap_creds_t *creds, int *http_status,
+								 uint8_t *tlv_error) {
+	if (!c || !pin || !creds) {
+		return false;
+	}
+	if (!creds->valid) {
+		airplay_creds_generate(creds);
+	}
+
+	ap_srp_result_t srp;
+	if (!hap_pair_setup_srp(c, pin, false, &srp, http_status, tlv_error)) {
 		return false;
 	}
 
+	// M5: derive EncryptKey & Controller-Sign key from SRP K.
+	static const uint8_t enc_salt[] = "Pair-Setup-Encrypt-Salt";
+	static const uint8_t enc_info[] = "Pair-Setup-Encrypt-Info";
+	static const uint8_t sign_salt[] = "Pair-Setup-Controller-Sign-Salt";
+	static const uint8_t sign_info[] = "Pair-Setup-Controller-Sign-Info";
+
+	uint8_t enc_key[32], dev_x[32];
+	ap_hkdf_sha512(srp.session_key, 64, enc_salt, sizeof(enc_salt) - 1, enc_info, sizeof(enc_info) - 1, enc_key, 32);
+	ap_hkdf_sha512(srp.session_key, 64, sign_salt, sizeof(sign_salt) - 1, sign_info, sizeof(sign_info) - 1, dev_x, 32);
+
+	size_t id_len = strlen(creds->client_id);
+	uint8_t dev_info[32 + 64 + 32];
+	memcpy(dev_info, dev_x, 32);
+	memcpy(dev_info + 32, creds->client_id, id_len);
+	memcpy(dev_info + 32 + id_len, creds->client_pk, 32);
+
+	uint8_t sig[64];
+	ap_ed25519_sign(sig, dev_info, 32 + id_len + 32, creds->client_seed, creds->client_pk);
+
+	uint8_t sub_tlv[256];
+	size_t sub_len = 0;
+	ap_tlv_append(sub_tlv, sizeof(sub_tlv), &sub_len, HAP_TLV_IDENTIFIER, (const uint8_t *)creds->client_id, id_len);
+	ap_tlv_append(sub_tlv, sizeof(sub_tlv), &sub_len, HAP_TLV_PUBLIC_KEY, creds->client_pk, 32);
+	ap_tlv_append(sub_tlv, sizeof(sub_tlv), &sub_len, HAP_TLV_SIGNATURE, sig, 64);
+
+	static const uint8_t nonce_m5[12] = {0, 0, 0, 0, 'P', 'S', '-', 'M', 's', 'g', '0', '5'};
+	uint8_t enc_m5[256 + 16];
+	ap_chacha20_poly1305_encrypt(enc_key, nonce_m5, NULL, 0, sub_tlv, sub_len, enc_m5, enc_m5 + sub_len);
+
+	uint8_t m5[384];
+	size_t m5_len = 0;
+	uint8_t state5 = 0x05;
+	ap_tlv_append(m5, sizeof(m5), &m5_len, HAP_TLV_STATE, &state5, 1);
+	ap_tlv_append(m5, sizeof(m5), &m5_len, HAP_TLV_ENCRYPTED_DATA, enc_m5, sub_len + 16);
+
+	airplay_http_resp_t r6;
+	if (!airplay_http_request(c, "POST", "/pair-setup", "application/octet-stream", "X-Apple-HKP: 3\r\n", m5, m5_len,
+							  &r6)) {
+		return false;
+	}
+	if (http_status) {
+		*http_status = r6.status;
+	}
+	if (r6.status != 200 || !r6.body || r6.body_len == 0) {
+		airplay_resp_free(&r6);
+		return false;
+	}
+
+	uint8_t err_code = 0;
+	size_t elen = 0;
+	if (ap_tlv_find(r6.body, r6.body_len, HAP_TLV_ERROR, &err_code, 1, &elen) && elen > 0) {
+		if (tlv_error) {
+			*tlv_error = err_code;
+		}
+		airplay_resp_free(&r6);
+		return false;
+	}
+
+	uint8_t enc_m6[1024];
+	size_t enc_m6_len = 0;
+	bool has_m6 = ap_tlv_find(r6.body, r6.body_len, HAP_TLV_ENCRYPTED_DATA, enc_m6, sizeof(enc_m6), &enc_m6_len);
+	airplay_resp_free(&r6);
+	if (!has_m6 || enc_m6_len <= 16) {
+		return false;
+	}
+
+	static const uint8_t nonce_m6[12] = {0, 0, 0, 0, 'P', 'S', '-', 'M', 's', 'g', '0', '6'};
+	uint8_t dec_m6[1024];
+	size_t pt_len = enc_m6_len - 16;
+	if (!ap_chacha20_poly1305_decrypt(enc_key, nonce_m6, NULL, 0, enc_m6, pt_len, enc_m6 + pt_len, dec_m6)) {
+		return false;
+	}
+	size_t spk_len = 0;
+	if (ap_tlv_find(dec_m6, pt_len, HAP_TLV_PUBLIC_KEY, creds->server_pk, 32, &spk_len) && spk_len == 32) {
+		creds->valid = true;
+	}
+	return true;
+}
+
+bool airplay_hap_pair_verify(airplay_conn_t *c, const airplay_hap_creds_t *creds, int *http_status,
+							 uint8_t *tlv_error) {
+	if (http_status) {
+		*http_status = 0;
+	}
+	if (tlv_error) {
+		*tlv_error = 0;
+	}
+	if (!c || !creds || !creds->valid) {
+		return false;
+	}
+
+	uint8_t eph_sk[32], eph_pk[32];
+	if (!fill_random(eph_sk, 32)) {
+		return false;
+	}
+	ap_x25519_base(eph_pk, eph_sk);
+
+	// M1: State=0x01, PublicKey=eph_pk
+	uint8_t m1[64];
+	size_t m1_len = 0;
+	uint8_t state1 = 0x01;
+	ap_tlv_append(m1, sizeof(m1), &m1_len, HAP_TLV_STATE, &state1, 1);
+	ap_tlv_append(m1, sizeof(m1), &m1_len, HAP_TLV_PUBLIC_KEY, eph_pk, 32);
+
+	airplay_http_resp_t r2;
+	if (!airplay_http_request(c, "POST", "/pair-verify", "application/octet-stream", "X-Apple-HKP: 3\r\n", m1, m1_len,
+							  &r2)) {
+		return false;
+	}
+	if (http_status) {
+		*http_status = r2.status;
+	}
+	if (r2.status != 200 || !r2.body || r2.body_len == 0) {
+		airplay_resp_free(&r2);
+		return false;
+	}
+
+	uint8_t err_code = 0;
+	size_t elen = 0;
+	if (ap_tlv_find(r2.body, r2.body_len, HAP_TLV_ERROR, &err_code, 1, &elen) && elen > 0) {
+		if (tlv_error) {
+			*tlv_error = err_code;
+		}
+		airplay_resp_free(&r2);
+		return false;
+	}
+
+	uint8_t srv_eph_pk[32], enc_m2[512];
+	size_t srv_pk_len = 0, enc_m2_len = 0;
+	bool ok_m2 = ap_tlv_find(r2.body, r2.body_len, HAP_TLV_PUBLIC_KEY, srv_eph_pk, 32, &srv_pk_len) &&
+				 srv_pk_len == 32 &&
+				 ap_tlv_find(r2.body, r2.body_len, HAP_TLV_ENCRYPTED_DATA, enc_m2, sizeof(enc_m2), &enc_m2_len) &&
+				 enc_m2_len > 16;
+	airplay_resp_free(&r2);
+	if (!ok_m2) {
+		return false;
+	}
+
+	uint8_t shared[32];
+	ap_x25519(shared, eph_sk, srv_eph_pk);
+
+	static const uint8_t pv_salt[] = "Pair-Verify-Encrypt-Salt";
+	static const uint8_t pv_info[] = "Pair-Verify-Encrypt-Info";
+	uint8_t pv_key[32];
+	ap_hkdf_sha512(shared, 32, pv_salt, sizeof(pv_salt) - 1, pv_info, sizeof(pv_info) - 1, pv_key, 32);
+
+	static const uint8_t nonce_m2[12] = {0, 0, 0, 0, 'P', 'V', '-', 'M', 's', 'g', '0', '2'};
+	uint8_t dec_m2[512];
+	size_t pt_m2_len = enc_m2_len - 16;
+	if (!ap_chacha20_poly1305_decrypt(pv_key, nonce_m2, NULL, 0, enc_m2, pt_m2_len, enc_m2 + pt_m2_len, dec_m2)) {
+		return false;
+	}
+
+	// M3: sign(eph_pk || client_id || srv_eph_pk)
+	size_t id_len = strlen(creds->client_id);
+	uint8_t sinfo[32 + 64 + 32];
+	memcpy(sinfo, eph_pk, 32);
+	memcpy(sinfo + 32, creds->client_id, id_len);
+	memcpy(sinfo + 32 + id_len, srv_eph_pk, 32);
+
+	uint8_t sig[64];
+	ap_ed25519_sign(sig, sinfo, 32 + id_len + 32, creds->client_seed, creds->client_pk);
+
+	uint8_t sub_m3[192];
+	size_t sub_m3_len = 0;
+	ap_tlv_append(sub_m3, sizeof(sub_m3), &sub_m3_len, HAP_TLV_IDENTIFIER, (const uint8_t *)creds->client_id, id_len);
+	ap_tlv_append(sub_m3, sizeof(sub_m3), &sub_m3_len, HAP_TLV_SIGNATURE, sig, 64);
+
+	static const uint8_t nonce_m3[12] = {0, 0, 0, 0, 'P', 'V', '-', 'M', 's', 'g', '0', '3'};
+	uint8_t enc_m3[192 + 16];
+	ap_chacha20_poly1305_encrypt(pv_key, nonce_m3, NULL, 0, sub_m3, sub_m3_len, enc_m3, enc_m3 + sub_m3_len);
+
+	uint8_t m3[256];
+	size_t m3_len = 0;
+	uint8_t state3 = 0x03;
+	ap_tlv_append(m3, sizeof(m3), &m3_len, HAP_TLV_STATE, &state3, 1);
+	ap_tlv_append(m3, sizeof(m3), &m3_len, HAP_TLV_ENCRYPTED_DATA, enc_m3, sub_m3_len + 16);
+
+	airplay_http_resp_t r4;
+	if (!airplay_http_request(c, "POST", "/pair-verify", "application/octet-stream", "X-Apple-HKP: 3\r\n", m3, m3_len,
+							  &r4)) {
+		return false;
+	}
+	if (http_status) {
+		*http_status = r4.status;
+	}
+	if (r4.status != 200) {
+		airplay_resp_free(&r4);
+		return false;
+	}
+	if (r4.body && r4.body_len > 0 && ap_tlv_find(r4.body, r4.body_len, HAP_TLV_ERROR, &err_code, 1, &elen) &&
+		elen > 0) {
+		if (tlv_error) {
+			*tlv_error = err_code;
+		}
+		airplay_resp_free(&r4);
+		return false;
+	}
+	airplay_resp_free(&r4);
+
 	uint8_t wkey[32], rkey[32];
-	ap_hap_derive_control_keys(srp.session_key, wkey, rkey);
+	ap_hap_derive_control_keys(shared, 32, wkey, rkey);
 	airplay_conn_enable_encryption(c, wkey, rkey);
 	return true;
 }
@@ -1445,7 +2071,7 @@ static bool bplist_write_double(uint8_t *out, size_t cap, size_t *pos, double va
 	}
 	uint64_t bits = 0;
 	memcpy(&bits, &val, sizeof(bits));
-	out[(*pos)++] = 0x23; // real, 2^3 = 8 bytes
+	out[(*pos)++] = 0x23;
 	store_be64(out + *pos, bits);
 	*pos += 8;
 	return true;
@@ -1458,15 +2084,13 @@ size_t airplay_build_play_bplist(const char *content_location, double start_posi
 	}
 	bool has_uuid = (uuid && uuid[0]);
 	uint8_t nkeys = has_uuid ? 3 : 2;
-	uint8_t nobjs = (uint8_t)(1 + nkeys * 2); // dict + keys + vals
+	uint8_t nobjs = (uint8_t)(1 + nkeys * 2);
 
 	uint16_t offsets[10];
 	size_t pos = 0;
 	memcpy(out, "bplist00", 8);
 	pos = 8;
 
-	// Object 0: dictionary with nkeys entries:
-	// keys are objects [1..nkeys], vals are objects [1+nkeys..2*nkeys]
 	offsets[0] = (uint16_t)pos;
 	out[pos++] = (uint8_t)(0xD0 | nkeys);
 	for (uint8_t i = 0; i < nkeys; i++) {
@@ -1476,7 +2100,6 @@ size_t airplay_build_play_bplist(const char *content_location, double start_posi
 		out[pos++] = (uint8_t)(1 + nkeys + i);
 	}
 
-	// Keys
 	offsets[1] = (uint16_t)pos;
 	if (!bplist_write_ascii(out, cap, &pos, "Content-Location")) {
 		return 0;
@@ -1492,7 +2115,6 @@ size_t airplay_build_play_bplist(const char *content_location, double start_posi
 		}
 	}
 
-	// Values
 	offsets[1 + nkeys] = (uint16_t)pos;
 	if (!bplist_write_ascii(out, cap, &pos, content_location)) {
 		return 0;
@@ -1508,7 +2130,6 @@ size_t airplay_build_play_bplist(const char *content_location, double start_posi
 		}
 	}
 
-	// Offset table (2-byte big-endian offsets)
 	uint64_t off_table_start = (uint64_t)pos;
 	if (pos + nobjs * 2 + 32 > cap) {
 		return 0;
@@ -1518,13 +2139,12 @@ size_t airplay_build_play_bplist(const char *content_location, double start_posi
 		out[pos++] = (uint8_t)(offsets[i] & 0xFF);
 	}
 
-	// 32-byte trailer
 	uint8_t trailer[32];
 	memset(trailer, 0, sizeof(trailer));
-	trailer[6] = 2; // offset_int_size = 2 bytes
-	trailer[7] = 1; // object_ref_size = 1 byte
+	trailer[6] = 2;
+	trailer[7] = 1;
 	store_be64(trailer + 8, nobjs);
-	store_be64(trailer + 16, 0); // top object = 0
+	store_be64(trailer + 16, 0);
 	store_be64(trailer + 24, off_table_start);
 	memcpy(out + pos, trailer, 32);
 	pos += 32;
@@ -1656,7 +2276,7 @@ static bool parse_bplist_playback_info(const uint8_t *buf, size_t len, airplay_p
 		}
 		uint8_t km = buf[kp++];
 		if ((km & 0xF0) != 0x50) {
-			continue; // ASCII key
+			continue;
 		}
 		size_t klen = 0;
 		if (!bplist_read_len(buf, (size_t)off_table, &kp, km & 0x0F, &klen) || kp + klen > off_table) {
@@ -1727,7 +2347,6 @@ bool airplay_parse_playback_info(const uint8_t *body, size_t len, airplay_playba
 	if (len >= 8 && memcmp(body, "bplist00", 8) == 0) {
 		return parse_bplist_playback_info(body, len, info);
 	}
-	// XML plist (text).
 	const char *xml = (const char *)body;
 	if (xml_plist_double(xml, "position", &info->position)) {
 		info->has_position = true;

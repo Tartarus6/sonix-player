@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "airplay_hap.h"
+#include "src/system/core/config.h"
 #include "src/system/core/json.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
@@ -2155,8 +2156,79 @@ static bool airplay_reconnect(airplay_conn_t *conn, const tvcast_device_t *dev, 
 	if (fd < 0) {
 		return false;
 	}
-	airplay_conn_init(conn, fd, session_id);
+	airplay_conn_init(conn, fd, dev->ip, port, session_id);
 	return true;
+}
+
+static void airplay_creds_key(const char *dev_id, char *out, size_t cap) {
+	size_t w = 0;
+	if (cap < 8) {
+		return;
+	}
+	out[w++] = 'a';
+	out[w++] = 'p';
+	out[w++] = '_';
+	for (const char *p = dev_id ? dev_id : ""; *p && w + 1 < cap; p++) {
+		if (isalnum((unsigned char)*p)) {
+			out[w++] = (char)tolower((unsigned char)*p);
+		}
+	}
+	out[w] = '\0';
+}
+
+static bool airplay_creds_load(const char *dev_id, airplay_hap_creds_t *out) {
+	if (!dev_id || !dev_id[0] || !out) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	char key[64];
+	airplay_creds_key(dev_id, key, sizeof(key));
+	const char *val = config_get("tvcast_airplay", key, "");
+	if (!val || !val[0]) {
+		return false;
+	}
+	const char *colon = strchr(val, ':');
+	if (!colon) {
+		return false;
+	}
+	size_t id_len = (size_t)(colon - val);
+	if (id_len < 8 || id_len >= sizeof(out->client_id)) {
+		return false;
+	}
+	const char *hex = colon + 1;
+	if (strlen(hex) < 64) {
+		return false;
+	}
+	memcpy(out->client_id, val, id_len);
+	out->client_id[id_len] = '\0';
+	for (int i = 0; i < 32; i++) {
+		unsigned int b = 0;
+		if (sscanf(hex + i * 2, "%2x", &b) != 1) {
+			return false;
+		}
+		out->client_seed[i] = (uint8_t)b;
+	}
+	ap_ed25519_publickey(out->client_pk, out->client_seed);
+	out->valid = true;
+	return true;
+}
+
+static void airplay_creds_save(const char *dev_id, const airplay_hap_creds_t *creds) {
+	if (!dev_id || !dev_id[0] || !creds || !creds->valid) {
+		return;
+	}
+	char key[64];
+	airplay_creds_key(dev_id, key, sizeof(key));
+	char val[160];
+	int pos = snprintf(val, sizeof(val), "%s:", creds->client_id);
+	if (pos <= 0 || pos + 65 >= (int)sizeof(val)) {
+		return;
+	}
+	for (int i = 0; i < 32; i++) {
+		snprintf(val + pos + i * 2, 3, "%02x", creds->client_seed[i]);
+	}
+	config_set("tvcast_airplay", key, val);
+	config_save();
 }
 
 static bool airplay_wait_for_pin(char *pin_out, size_t pin_cap) {
@@ -2197,18 +2269,41 @@ static bool airplay_wait_for_pin(char *pin_out, size_t pin_cap) {
 }
 
 static bool airplay_authenticate_hap(airplay_conn_t *conn, const tvcast_device_t *dev, const char *session_id,
-									 bool try_transient_first) {
+									 bool try_transient_first, airplay_hap_creds_t *creds_out,
+									 bool *used_pair_verify_out) {
 	int st = 0;
 	uint8_t tlv_err = 0;
+	*used_pair_verify_out = false;
+	memset(creds_out, 0, sizeof(*creds_out));
 
-	if (try_transient_first) {
-		if (airplay_hap_pair_transient(conn, "3939", &st, &tlv_err)) {
+	// 1. If we already paired with this TV before, authenticate immediately via pair-verify (no PIN).
+	airplay_hap_creds_t saved;
+	if (airplay_creds_load(dev->id, &saved)) {
+		if (airplay_hap_pair_verify(conn, &saved, &st, &tlv_err)) {
+			fprintf(stderr, "tvcast-ap: pair-verify ok with saved creds\n");
+			*creds_out = saved;
+			*used_pair_verify_out = true;
 			return true;
+		}
+		fprintf(stderr, "tvcast-ap: saved pair-verify failed (http=%d tlv=%u), re-pairing\n", st, (unsigned)tlv_err);
+		if (!airplay_reconnect(conn, dev, session_id)) {
+			pthread_mutex_lock(&state_lock);
+			snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+			pthread_mutex_unlock(&state_lock);
+			return false;
 		}
 	}
 
-	// Receiver requires an on-screen 4-digit PIN (Roku TV "First Time / Every Time",
-	// Apple TV passcode, etc.): trigger /pair-pin-start and ask the user.
+	// 2. Try passwordless transient pairing ("3939") when the TV doesn't advertise a PIN requirement.
+	if (try_transient_first) {
+		if (airplay_hap_pair_transient(conn, "3939", &st, &tlv_err)) {
+			fprintf(stderr, "tvcast-ap: transient pair-setup (3939) ok\n");
+			return true;
+		}
+		fprintf(stderr, "tvcast-ap: transient pair-setup failed (http=%d tlv=%u)\n", st, (unsigned)tlv_err);
+	}
+
+	// 3. Full HAP PIN pairing (pair-pin-start -> pair-setup M1..M6 -> pair-verify M1..M4).
 	for (int attempt = 0; attempt < 5; attempt++) {
 		if (!airplay_reconnect(conn, dev, session_id)) {
 			pthread_mutex_lock(&state_lock);
@@ -2217,14 +2312,34 @@ static bool airplay_authenticate_hap(airplay_conn_t *conn, const tvcast_device_t
 			return false;
 		}
 		airplay_pair_pin_start(conn, &st);
+		fprintf(stderr, "tvcast-ap: pair-pin-start http=%d\n", st);
 
 		char pin[32] = "";
 		if (!airplay_wait_for_pin(pin, sizeof(pin))) {
 			return false;
 		}
-		if (airplay_hap_pair_transient(conn, pin, &st, &tlv_err)) {
-			return true;
+
+		airplay_hap_creds_t fresh;
+		airplay_creds_generate(&fresh);
+		if (airplay_hap_pair_setup_full(conn, pin, &fresh, &st, &tlv_err)) {
+			fprintf(stderr, "tvcast-ap: pair-setup M1..M6 ok, saving creds and running pair-verify\n");
+			airplay_creds_save(dev->id, &fresh);
+
+			// Establish encrypted session via pair-verify on a fresh TCP connection.
+			if (airplay_reconnect(conn, dev, session_id) &&
+				airplay_hap_pair_verify(conn, &fresh, &st, &tlv_err)) {
+				fprintf(stderr, "tvcast-ap: pair-verify M1..M4 ok (encrypted channel active)\n");
+				*creds_out = fresh;
+				*used_pair_verify_out = true;
+				return true;
+			}
+			fprintf(stderr, "tvcast-ap: pair-verify after setup failed (http=%d tlv=%u)\n", st, (unsigned)tlv_err);
+			pthread_mutex_lock(&state_lock);
+			snprintf(sess_error, sizeof(sess_error), "AirPlay verify %d", st);
+			pthread_mutex_unlock(&state_lock);
+			return false;
 		}
+		fprintf(stderr, "tvcast-ap: pair-setup M1..M6 failed (http=%d tlv=%u)\n", st, (unsigned)tlv_err);
 		pthread_mutex_lock(&state_lock);
 		snprintf(sess_error, sizeof(sess_error), "%s", tr("tvcast_pin_invalid"));
 		pthread_mutex_unlock(&state_lock);
@@ -2233,12 +2348,18 @@ static bool airplay_authenticate_hap(airplay_conn_t *conn, const tvcast_device_t
 }
 
 static void run_airplay_session(const tvcast_device_t *dev) {
+	static const char *AP_PROTO_HDR = "X-Apple-ProtocolVersion: 1\r\n";
+
 	char session_id[40];
 	make_uuid_v4(session_id);
 
 	airplay_conn_t conn;
 	memset(&conn, 0, sizeof(conn));
 	conn.fd = -1;
+
+	airplay_conn_t rev_conn;
+	memset(&rev_conn, 0, sizeof(rev_conn));
+	rev_conn.fd = -1;
 
 	if (!airplay_reconnect(&conn, dev, session_id)) {
 		pthread_mutex_lock(&state_lock);
@@ -2247,15 +2368,18 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 		return;
 	}
 
+	airplay_hap_creds_t creds;
+	memset(&creds, 0, sizeof(creds));
+	bool used_pair_verify = false;
 	bool pin_advertised = (dev->ap_flags & (0x08u | 0x200u)) != 0;
+
 	if (dev->ap_needs_hap || pin_advertised) {
-		if (!airplay_authenticate_hap(&conn, dev, session_id, !pin_advertised)) {
+		if (!airplay_authenticate_hap(&conn, dev, session_id, !pin_advertised, &creds, &used_pair_verify)) {
 			goto out;
 		}
 	} else {
-		// Probe unencrypted AirPlay 1 endpoint; upgrade to HAP if 403 / 470 returned.
 		airplay_http_resp_t probe;
-		if (!airplay_http_request(&conn, "GET", "/playback-info", NULL, NULL, NULL, 0, &probe)) {
+		if (!airplay_http_request(&conn, "GET", "/playback-info", NULL, AP_PROTO_HDR, NULL, 0, &probe)) {
 			pthread_mutex_lock(&state_lock);
 			snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
 			pthread_mutex_unlock(&state_lock);
@@ -2264,9 +2388,31 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 		int pst = probe.status;
 		airplay_resp_free(&probe);
 		if (pst == 403 || pst == 470 || pst == 401) {
-			if (!airplay_authenticate_hap(&conn, dev, session_id, true)) {
+			if (!airplay_authenticate_hap(&conn, dev, session_id, true, &creds, &used_pair_verify)) {
 				goto out;
 			}
+		}
+	}
+
+	// Open the PTTH/1.0 reverse event channel (keeps AirPlay 2 sessions alive on Roku TV / Apple TV).
+	if (airplay_reconnect(&rev_conn, dev, session_id)) {
+		bool rev_auth = true;
+		int rst = 0;
+		uint8_t rtlv = 0;
+		if (conn.encrypted) {
+			if (used_pair_verify && creds.valid) {
+				rev_auth = airplay_hap_pair_verify(&rev_conn, &creds, &rst, &rtlv);
+			} else {
+				rev_auth = airplay_hap_pair_transient(&rev_conn, "3939", &rst, &rtlv);
+			}
+		}
+		if (!rev_auth || !airplay_start_reverse(&rev_conn, &rst)) {
+			fprintf(stderr, "tvcast-ap: reverse channel unavailable (auth=%d http=%d), continuing without\n",
+					rev_auth ? 1 : 0, rst);
+			close(rev_conn.fd);
+			rev_conn.fd = -1;
+		} else {
+			fprintf(stderr, "tvcast-ap: reverse PTTH/1.0 channel active (http=%d)\n", rst);
 		}
 	}
 
@@ -2284,7 +2430,7 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 		pending_cmds_t c;
 		take_pending_cmds(&c);
 		if (c.do_disconnect) {
-			airplay_http_request(&conn, "POST", "/stop", NULL, NULL, NULL, 0, NULL);
+			airplay_http_request(&conn, "POST", "/stop", NULL, AP_PROTO_HDR, NULL, 0, NULL);
 			break;
 		}
 
@@ -2307,28 +2453,36 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 				uint8_t bplist[512];
 				size_t blen = airplay_build_play_bplist(media_url, 0.0, track_uuid, bplist, sizeof(bplist));
 				airplay_http_resp_t r;
+				memset(&r, 0, sizeof(r));
 				bool ok = false;
-				if (blen > 0 && airplay_http_request(&conn, "POST", "/play", "application/x-apple-binary-plist", NULL,
-													 bplist, blen, &r)) {
+				int last_st = 0;
+
+				if (blen > 0 && airplay_http_request(&conn, "POST", "/play", "application/x-apple-binary-plist",
+													 AP_PROTO_HDR, bplist, blen, &r)) {
+					last_st = r.status;
+					fprintf(stderr, "tvcast-ap: POST /play (bplist) -> HTTP %d (%s)\n", r.status, media_url);
 					if (r.status >= 200 && r.status < 300) {
 						ok = true;
-					} else if (r.status == 400 || r.status == 415 || r.status == 500) {
-						// Fallback to AirPlay 1 text/parameters body.
+					} else {
 						airplay_resp_free(&r);
 						char tparams[320];
-						int tpl = snprintf(tparams, sizeof(tparams), "Content-Location: %s\nStart-Position: 0.0\n",
+						int tpl = snprintf(tparams, sizeof(tparams), "Content-Location: %s\r\nStart-Position: 0.0\r\n",
 										   media_url);
-						if (tpl > 0 && airplay_http_request(&conn, "POST", "/play", "text/parameters", NULL,
+						if (tpl > 0 && airplay_http_request(&conn, "POST", "/play", "text/parameters", AP_PROTO_HDR,
 															(const uint8_t *)tparams, (size_t)tpl, &r)) {
+							last_st = r.status;
+							fprintf(stderr, "tvcast-ap: POST /play (text/parameters) -> HTTP %d\n", r.status);
 							ok = (r.status >= 200 && r.status < 300);
 						}
 					}
 					airplay_resp_free(&r);
+				} else {
+					fprintf(stderr, "tvcast-ap: POST /play transport error\n");
 				}
 
 				if (ok) {
 					if (c.load_paused) {
-						airplay_http_request(&conn, "POST", "/rate?value=0.000000", NULL, NULL, NULL, 0, NULL);
+						airplay_http_request(&conn, "POST", "/rate?value=0.000000", NULL, AP_PROTO_HDR, NULL, 0, NULL);
 					}
 					if (c.load_pos > 1.0) {
 						pending_seek = c.load_pos;
@@ -2344,52 +2498,62 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 					pb_pos_ts = now_ms();
 					pb_completed = false;
 					pthread_mutex_unlock(&state_lock);
+				} else {
+					pthread_mutex_lock(&state_lock);
+					if (last_st > 0) {
+						snprintf(sess_error, sizeof(sess_error), "AirPlay HTTP %d", last_st);
+					} else {
+						snprintf(sess_error, sizeof(sess_error), "%s", tr("connection_failed"));
+					}
+					pb_status = AUDIO_STATUS_STOPPED;
+					pthread_mutex_unlock(&state_lock);
 				}
 			}
 		}
 
 		if (c.do_pause) {
-			if (!airplay_http_request(&conn, "POST", "/rate?value=0.000000", NULL, NULL, NULL, 0, NULL)) {
+			if (!airplay_http_request(&conn, "POST", "/rate?value=0.000000", NULL, AP_PROTO_HDR, NULL, 0, NULL)) {
 				break;
 			}
 			was_playing = false;
 		}
 		if (c.do_play) {
-			if (!airplay_http_request(&conn, "POST", "/rate?value=1.000000", NULL, NULL, NULL, 0, NULL)) {
+			if (!airplay_http_request(&conn, "POST", "/rate?value=1.000000", NULL, AP_PROTO_HDR, NULL, 0, NULL)) {
 				break;
 			}
 			was_playing = true;
 		}
 		if (c.do_stop) {
-			airplay_http_request(&conn, "POST", "/stop", NULL, NULL, NULL, 0, NULL);
+			airplay_http_request(&conn, "POST", "/stop", NULL, AP_PROTO_HDR, NULL, 0, NULL);
 			was_playing = false;
 			pending_seek = -1.0;
 		}
 		if (c.do_seek) {
 			char spath[64];
 			snprintf(spath, sizeof(spath), "/scrub?position=%.3f", c.seek_pos);
-			airplay_http_request(&conn, "POST", spath, NULL, NULL, NULL, 0, NULL);
+			airplay_http_request(&conn, "POST", spath, NULL, AP_PROTO_HDR, NULL, 0, NULL);
 			pending_seek = -1.0;
 		}
 		if (c.do_vol) {
 			char vpath[64];
 			snprintf(vpath, sizeof(vpath), "/volume?volume=%.2f", (double)c.vol_val / 100.0);
-			airplay_http_request(&conn, "POST", vpath, NULL, NULL, NULL, 0, NULL);
+			airplay_http_request(&conn, "POST", vpath, NULL, AP_PROTO_HDR, NULL, 0, NULL);
 		}
 
 		int64_t t = now_ms();
 		if (pending_seek > 0.0 && t >= pending_seek_at) {
 			char spath[64];
 			snprintf(spath, sizeof(spath), "/scrub?position=%.3f", pending_seek);
-			airplay_http_request(&conn, "POST", spath, NULL, NULL, NULL, 0, NULL);
+			airplay_http_request(&conn, "POST", spath, NULL, AP_PROTO_HDR, NULL, 0, NULL);
 			pending_seek = -1.0;
 		}
 
 		if (t - last_poll >= AIRPLAY_POLL_INTERVAL_MS) {
 			last_poll = t;
 			airplay_http_resp_t pi_resp;
-			if (!airplay_http_request(&conn, "GET", "/playback-info", NULL, NULL, NULL, 0, &pi_resp)) {
-				break; // TV disconnected
+			if (!airplay_http_request(&conn, "GET", "/playback-info", NULL, AP_PROTO_HDR, NULL, 0, &pi_resp)) {
+				fprintf(stderr, "tvcast-ap: GET /playback-info transport error, disconnecting\n");
+				break;
 			}
 			airplay_playback_info_t info;
 			bool parsed = (pi_resp.status == 200 && pi_resp.body &&
@@ -2400,7 +2564,7 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 				if (pending_seek > 0.0 && info.has_ready && info.ready_to_play) {
 					char spath[64];
 					snprintf(spath, sizeof(spath), "/scrub?position=%.3f", pending_seek);
-					airplay_http_request(&conn, "POST", spath, NULL, NULL, NULL, 0, NULL);
+					airplay_http_request(&conn, "POST", spath, NULL, AP_PROTO_HDR, NULL, 0, NULL);
 					pending_seek = -1.0;
 				}
 				pthread_mutex_lock(&state_lock);
@@ -2437,13 +2601,31 @@ static void run_airplay_session(const tvcast_device_t *dev) {
 			}
 		}
 
-		struct pollfd pfd = {.fd = wake_pipe[0], .events = POLLIN};
-		if (poll(&pfd, 1, 250) > 0 && (pfd.revents & POLLIN)) {
-			drain_wake();
+		struct pollfd pfds[2];
+		int nfds = 0;
+		pfds[nfds++] = (struct pollfd){.fd = wake_pipe[0], .events = POLLIN};
+		int ri = -1;
+		if (rev_conn.fd >= 0) {
+			ri = nfds;
+			pfds[nfds++] = (struct pollfd){.fd = rev_conn.fd, .events = POLLIN};
+		}
+		if (poll(pfds, (nfds_t)nfds, 250) > 0) {
+			if (pfds[0].revents & POLLIN) {
+				drain_wake();
+			}
+			if (ri >= 0 && (pfds[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
+				if (!airplay_handle_reverse_event(&rev_conn)) {
+					close(rev_conn.fd);
+					rev_conn.fd = -1;
+				}
+			}
 		}
 	}
 
 out:
+	if (rev_conn.fd >= 0) {
+		close(rev_conn.fd);
+	}
 	if (conn.fd >= 0) {
 		close(conn.fd);
 	}
