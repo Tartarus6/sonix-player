@@ -45,6 +45,10 @@ void usbaudio_poll(void);
 
 // Whether the sound is going out over the port right now.
 bool usbaudio_active(void);
+// The PCM name of the USB card in use ("plughw:1,0"), for whoever hands the
+// sound back to "the wired output" -- Bluetooth going away, mostly. False, and
+// `out` empty, when the port is empty.
+bool usbaudio_output_pcm(char *out, size_t out_size);
 
 // The card's name ("Headset", "USB Audio DAC"...), empty when there is none.
 void usbaudio_card_name(char *out, size_t out_size);

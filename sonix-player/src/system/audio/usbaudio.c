@@ -722,6 +722,19 @@ void usbaudio_poll(void) {
 
 bool usbaudio_active(void) { return active_card >= 0; }
 
+bool usbaudio_output_pcm(char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return false;
+	}
+	int card = active_card; // read once: the poll can change it under us
+	if (card < 0) {
+		out[0] = '\0';
+		return false;
+	}
+	snprintf(out, out_size, "plughw:%d,0", card); // the name usbaudio_poll() routes to
+	return true;
+}
+
 bool usbaudio_has_volume_control(void) { return active_card >= 0 && volume_control[0] && volume_max > volume_min; }
 
 void usbaudio_card_name(char *out, size_t out_size) {
