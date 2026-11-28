@@ -48,4 +48,8 @@ int podcastrss_episodes(long long feed_id, podcast_episode_t *out, int max, int 
 bool podcastrss_feed(long long feed_id, podcast_feed_t *out);
 bool podcastrss_episode(long long feed_id, long long episode_id, podcast_episode_t *out);
 
+// Drops `feed_id` (or all cached feeds when feed_id <= 0) from the in-memory
+// RSS cache so the next request fetches fresh XML from the server.
+void podcastrss_invalidate(long long feed_id);
+
 #endif /* PODCASTRSS_H */

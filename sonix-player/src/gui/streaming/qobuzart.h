@@ -26,7 +26,7 @@
 
 // How many list rows may have a cover in flight: the rows that fit on screen,
 // plus margin for scrolling.
-#define QOBUZART_SLOTS 12
+#define QOBUZART_SLOTS 16
 
 // Cover URLs are long but not unbounded.
 #define QOBUZART_URL_MAX 512

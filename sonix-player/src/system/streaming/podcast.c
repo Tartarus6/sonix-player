@@ -142,6 +142,7 @@ static bool read_feed(const json_doc_t *doc, int obj, podcast_feed_t *out) {
 		return false;
 	}
 	json_obj_str(doc, obj, "artistName", out->author, sizeof(out->author));
+	json_obj_str(doc, obj, "primaryGenreName", out->genre, sizeof(out->genre));
 	// 600 px is the largest square Apple gives here; the list thumbnails and the
 	// cover both come from it.
 	if (!json_obj_str(doc, obj, "artworkUrl600", out->image, sizeof(out->image)) || !out->image[0]) {

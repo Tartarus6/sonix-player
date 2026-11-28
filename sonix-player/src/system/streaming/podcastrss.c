@@ -11,6 +11,7 @@
 
 #include "src/system/core/lang.h"
 #include "src/system/net/http.h"
+#include "src/system/streaming/podcaststore.h"
 
 // A feed with a few hundred episodes and their show notes runs to a few
 // megabytes. A longer one is cut here, as the catalogue's answers are, and the
@@ -504,6 +505,10 @@ static bool parse(const char *url, const char *body, size_t len, parsed_t *out) 
 	if (!first_text(channel, head_end, "itunes:author", feed->author, sizeof(feed->author))) {
 		first_text(channel, head_end, "author", feed->author, sizeof(feed->author));
 	}
+	const char *cat = find_tag(channel, head_end, "itunes:category");
+	if (cat) {
+		tag_attribute(cat, head_end, "text", feed->genre, sizeof(feed->genre));
+	}
 	channel_image(channel, head_end, feed->image, sizeof(feed->image));
 	if (!feed->title[0]) {
 		return false;
@@ -583,6 +588,10 @@ static bool fetch(const char *url, parsed_t *out) {
 		free(out->episodes);
 		out->episodes = NULL;
 		podcast_set_last_error(tr("podcast_rss_not_a_feed"));
+	} else {
+		// Persist the latest episodes in SQLite so Show Detail, Episodes feed,
+		// and Add Episodes open instantaneously without waiting for RSS again.
+		podcaststore_cache_put(out->feed.id, out->episodes, out->count);
 	}
 	return ok;
 }
@@ -752,4 +761,20 @@ bool podcastrss_episode(long long feed_id, long long episode_id, podcast_episode
 		podcast_set_last_error(tr("podcast_that_episode_is_gone"));
 	}
 	return found;
+}
+
+void podcastrss_invalidate(long long feed_id) {
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < RSS_CACHE_FEEDS; i++) {
+		if (!cache[i].valid) {
+			continue;
+		}
+		if (feed_id <= 0 || cache[i].parsed.feed.id == feed_id) {
+			free(cache[i].parsed.episodes);
+			cache[i].parsed.episodes = NULL;
+			cache[i].parsed.count = 0;
+			cache[i].valid = false;
+		}
+	}
+	pthread_mutex_unlock(&lock);
 }

@@ -30,6 +30,7 @@
 
 #define PODCAST_TITLE_MAX 160
 #define PODCAST_AUTHOR_MAX 120
+#define PODCAST_GENRE_MAX 64
 #define PODCAST_URL_MAX 512
 #define PODCAST_PAGE_LIMIT 60
 // The feed's own address, the RSS. Shorter than the other addresses: it is
@@ -48,6 +49,7 @@ typedef struct {
 	long long id; // podcastrss_feed_id(url), which is how it is found again
 	char title[PODCAST_TITLE_MAX];
 	char author[PODCAST_AUTHOR_MAX];
+	char genre[PODCAST_GENRE_MAX];
 	char image[PODCAST_URL_MAX];
 	char url[PODCAST_FEED_URL_MAX]; // the RSS feed; "" when not known
 	int episode_count;				 // 0 when the catalogue does not say

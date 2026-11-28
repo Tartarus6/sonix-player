@@ -78,4 +78,45 @@ void podcastpage_hero_request(const char *url, int size);
 bool podcastpage_hero_take(cover_image_t *out, bool *finished);
 void podcastpage_hero_release(void);
 
+// ---------------------------------------------------------------------------
+// Redesigned 4-tab Podcasts hub & playlist/download integration
+// ---------------------------------------------------------------------------
+
+typedef enum {
+	PODCAST_TAB_SHOWS     = 0,
+	PODCAST_TAB_EPISODES  = 1,
+	PODCAST_TAB_PLAYLISTS = 2,
+	PODCAST_TAB_DISCOVER  = 3,
+} podcast_tab_t;
+
+// Switches back to podcast_screen on the chosen bottom tab.
+void podcastpage_open_tab(podcast_tab_t tab);
+
+// Opens the quick playlist picker (or New Playlist flow) to add `episode`.
+void podcastpage_add_to_playlist(lv_obj_t *anchor, const podcast_episode_t *episode);
+
+// Starts downloading a single episode directly (used by Episodes & Show Detail
+// inline download buttons). Shows a subtle inline progress ring while active.
+void podcastpage_download_episode(const podcast_episode_t *episode, const char *feed_title,
+								  const char *author, const char *image);
+
+// Returns the episode id currently downloading (0 when idle), writing 0..100
+// progress percentage into `pct_out` if non-NULL.
+long long podcastpage_downloading_episode_id(int *pct_out);
+
+// Plays `episodes[start_index]` and queues the episodes after it in order.
+void podcastpage_play_episode_list(const podcast_episode_t *episodes, int count, int start_index);
+
+// Shared adaptive theme color helpers (Dark/Light + Accent + Dynamic Tint).
+lv_color_t podcast_color_ink(lv_color_t bg);
+lv_color_t podcast_accent_ink(void);
+lv_color_t podcast_heading_color(void);
+lv_color_t podcast_progress_track_color(void);
+
+// Formats a relative date ("Today", "Yesterday", "7d ago", or "12 Oct").
+void podcast_format_rel_date(long published, char *out, size_t size);
+
+// Formats a compact duration ("42m", "1h 15m", "3h 20m").
+void podcast_format_short_duration(int seconds, char *out, size_t size);
+
 #endif /* PODCASTPAGE_H */
