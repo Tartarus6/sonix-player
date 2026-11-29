@@ -898,6 +898,22 @@ static void hero_clear(page_t *p) {
 	p->hero_waiting = false;
 }
 
+static bool feed_hero_tried_local;
+
+static bool feed_local_cover_path(const char *title, char *out, size_t size) {
+	const char *dl_root = podcastdl_root();
+	if (!dl_root || !dl_root[0] || !title || !title[0]) return false;
+	char folder_name[128];
+	podcastdl_safe_name(title, "Podcast", folder_name, sizeof(folder_name));
+	static const char *const EXTS[] = {"jpg", "png"};
+	for (int i = 0; i < 2; i++) {
+		snprintf(out, size, "%s/%s/cover.%s", dl_root, folder_name, EXTS[i]);
+		struct stat st;
+		if (stat(out, &st) == 0 && st.st_size > 0) return true;
+	}
+	return false;
+}
+
 static void hero_poll_cb(lv_timer_t *timer) {
 	bool waiting = false;
 	if (card_page.hero_waiting) {
@@ -919,6 +935,13 @@ static void hero_poll_cb(lv_timer_t *timer) {
 			feed_page.hero_waiting = false;
 		} else if (finished) {
 			feed_page.hero_waiting = false;
+			char local_cover[512];
+			if (!feed_hero_tried_local &&
+				feed_local_cover_path(open_feed.title, local_cover, sizeof(local_cover))) {
+				feed_hero_tried_local = true;
+				podcastpage_hero_request(local_cover, HERO_COVER);
+				feed_page.hero_waiting = true;
+			}
 		}
 		waiting = waiting || feed_page.hero_waiting;
 	}
@@ -948,8 +971,15 @@ static void feed_hero_load(void) {
 	page_t *p = &feed_page;
 	hero_clear(p);
 	podcastpage_hero_release();
-	if (!open_feed.image[0]) return;
-	podcastpage_hero_request(open_feed.image, HERO_COVER);
+	feed_hero_tried_local = false;
+	const char *src = open_feed.image;
+	char local_cover[512];
+	if (!src[0] && feed_local_cover_path(open_feed.title, local_cover, sizeof(local_cover))) {
+		src = local_cover;
+		feed_hero_tried_local = true;
+	}
+	if (!src[0]) return;
+	podcastpage_hero_request(src, HERO_COVER);
 	p->hero_waiting = true;
 	hero_wake();
 }
@@ -1485,13 +1515,21 @@ void podcastcard_feed_loaded(unsigned ticket, int count, const char *error, cons
 		if (!open_feed.author[0]) snprintf(open_feed.author, sizeof(open_feed.author), "%s", info->author);
 		if (!open_feed.genre[0]) snprintf(open_feed.genre, sizeof(open_feed.genre), "%s", info->genre);
 		if (!open_feed.url[0]) snprintf(open_feed.url, sizeof(open_feed.url), "%s", info->url);
-		if (info->episode_count > 0) open_feed.episode_count = info->episode_count;
-		podcastsubs_update(&open_feed);
 		if (!open_feed.title[0] && info->title[0]) {
 			snprintf(open_feed.title, sizeof(open_feed.title), "%s", info->title);
 		}
-		if (!open_feed.image[0] && info->image[0]) {
+		bool image_updated = false;
+		bool hero_failed = !p->hero_waiting && p->hero_image.dsc.data == NULL;
+		if (info->image[0] &&
+			(!open_feed.image[0] || (hero_failed && strcmp(open_feed.image, info->image) != 0))) {
+			bool replacing = open_feed.image[0] != '\0';
 			snprintf(open_feed.image, sizeof(open_feed.image), "%s", info->image);
+			if (replacing) podcastsubs_set_image(open_feed.id, open_feed.image);
+			image_updated = true;
+		}
+		if (info->episode_count > 0) open_feed.episode_count = info->episode_count;
+		podcastsubs_update(&open_feed);
+		if (image_updated) {
 			feed_hero_load();
 		}
 		podcastpage_set_browsing(&open_feed);

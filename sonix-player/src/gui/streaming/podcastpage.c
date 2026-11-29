@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -266,6 +267,19 @@ static bool network_up(void) {
 #endif
 }
 
+static const char *podcast_card_root(void) {
+#ifdef HOST_BUILD
+	if (g_cfg && g_cfg->sd_root_path && g_cfg->sd_root_path[0]) {
+		return g_cfg->sd_root_path;
+	}
+#endif
+	const char *root = storage_sd_root();
+	if (root && root[0]) {
+		return root;
+	}
+	return (g_cfg && g_cfg->sd_root_path) ? g_cfg->sd_root_path : "";
+}
+
 // ---------------------------------------------------------------------------
 // Shared URL-Deduplicated Cover Art Cache
 //
@@ -279,6 +293,7 @@ typedef struct {
 	cover_image_t image;
 	bool ready;
 	bool failed;
+	bool failed_online;
 	unsigned stamp;
 } art_entry_t;
 
@@ -288,6 +303,30 @@ static int art_slot_entry[ART_SLOT_COUNT]; // index in art_cache, or -1
 static const char podcast_art_owner;
 static lv_timer_t *art_timer;
 static lv_timer_t *art_drop_timer;
+
+static void art_detach_dsc(const lv_image_dsc_t *dsc);
+static void sync_start_if_needed(bool force);
+
+static void art_clear_failed(void) {
+	for (int i = 0; i < ART_CACHE_CAP; i++) {
+		if (art_cache[i].failed) {
+			art_cache[i].failed = false;
+			art_cache[i].failed_online = false;
+		}
+	}
+}
+
+static bool art_url_failed_online(const char *url) {
+	if (!url || !url[0]) {
+		return false;
+	}
+	for (int i = 0; i < ART_CACHE_CAP; i++) {
+		if (art_cache[i].failed && art_cache[i].failed_online && strcmp(art_cache[i].url, url) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static int art_find(const char *url, int size) {
 	if (!url || !url[0]) {
@@ -354,10 +393,10 @@ static const lv_image_dsc_t *art_get_or_request(const char *url, int size) {
 		if (victim < 0) {
 			return NULL;
 		}
-		// Detach widgets before freeing pixels: callers re-apply placeholders
-		// when needed, and LRU only evicts off-screen entries because
-		// ART_CACHE_CAP (28) > visible images on any single screen.
+		// Detach any LVGL widget still referencing this descriptor before
+		// freeing its pixel buffer.
 		if (art_cache[victim].ready) {
+			art_detach_dsc(&art_cache[victim].image.dsc);
 			cover_free(&art_cache[victim].image);
 		}
 		memset(&art_cache[victim], 0, sizeof(art_cache[victim]));
@@ -422,6 +461,7 @@ static void art_drop_all(void);
 
 static void art_poll_cb(lv_timer_t *timer) {
 	bool any_done = false;
+	bool any_online_fail = false;
 	for (int s = 0; s < ART_SLOT_COUNT; s++) {
 		int idx = art_slot_entry[s];
 		if (idx < 0 || idx >= ART_CACHE_CAP) {
@@ -430,14 +470,20 @@ static void art_poll_cb(lv_timer_t *timer) {
 		cover_image_t img;
 		bool finished = false;
 		if (qobuzart_take(&podcast_art_owner, s, &img, &finished)) {
+			art_detach_dsc(&art_cache[idx].image.dsc);
 			cover_free(&art_cache[idx].image);
 			art_cache[idx].image = img;
 			art_cache[idx].ready = true;
 			art_cache[idx].failed = false;
+			art_cache[idx].failed_online = false;
 			art_slot_entry[s] = -1;
 			any_done = true;
 		} else if (finished) {
 			art_cache[idx].failed = true;
+			art_cache[idx].failed_online = !offline && network_up() && art_cache[idx].url[0] != '/';
+			if (art_cache[idx].failed_online) {
+				any_online_fail = true;
+			}
 			art_slot_entry[s] = -1;
 			any_done = true;
 		}
@@ -448,6 +494,9 @@ static void art_poll_cb(lv_timer_t *timer) {
 		if (act == podcast_screen) {
 			if (active_tab == PODCAST_TAB_SHOWS) {
 				shows_apply_art();
+				if (any_online_fail) {
+					sync_start_if_needed(false);
+				}
 			} else if (active_tab == PODCAST_TAB_PLAYLISTS) {
 				playlists_apply_art();
 			} else if (active_tab == PODCAST_TAB_DISCOVER) {
@@ -906,8 +955,11 @@ static void run_feed_job(const job_t *job) {
 		want = PODCAST_MAX_HELD;
 	}
 	feed_answer_error[0] = '\0';
-	feed_answer_has_info = job->feed != 0 && podcast_feed(job->id, &feed_answer_info);
 	int n = podcast_episodes(job->id, queued_episodes, want);
+	// podcastrss keeps the parsed channel header in memory right after
+	// podcast_episodes(), so reading feed metadata here costs zero extra HTTP
+	// requests and lets Show Detail heal empty or broken artwork URLs.
+	feed_answer_has_info = (n >= 0 || job->feed != 0) && podcast_feed(job->id, &feed_answer_info);
 	if (n < 0) {
 		// Fall back to SQLite cached episodes when offline or server fails!
 		int cached = podcaststore_cache_for_feed(job->id, queued_episodes, want);
@@ -1100,6 +1152,36 @@ static void *worker_main(void *arg) {
 static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool sync_running;
 static lv_obj_t *ep_sync_bar;
+static long long meta_healed_ids[PODCASTSUBS_MAX];
+static int meta_healed_count;
+
+static void shows_sync_meta_applied(const podcast_feed_t *meta);
+
+static bool meta_heal_tried(long long id) {
+	for (int i = 0; i < meta_healed_count; i++) {
+		if (meta_healed_ids[i] == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void meta_heal_mark(long long id) {
+	if (meta_heal_tried(id) || meta_healed_count >= PODCASTSUBS_MAX) {
+		return;
+	}
+	meta_healed_ids[meta_healed_count++] = id;
+}
+
+static void sync_feed_meta_cb(void *user) {
+	podcast_feed_t *meta = user;
+	if (!meta) {
+		return;
+	}
+	podcastsubs_update(meta);
+	shows_sync_meta_applied(meta);
+	free(meta);
+}
 
 static void sync_progress_ui_cb(void *user) {
 	bool still_running = user != NULL;
@@ -1132,6 +1214,18 @@ static void *sync_worker_main(void *arg) {
 				usleep(500000);
 			}
 			int n = podcast_episodes(batch->ids[i], buf, PODCASTSTORE_FEED_CACHE_MAX);
+			if (n >= 0) {
+				podcast_feed_t info;
+				if (podcast_feed(batch->ids[i], &info)) {
+					podcast_feed_t *copy = malloc(sizeof(*copy));
+					if (copy) {
+						*copy = info;
+						if (!gui_post(sync_feed_meta_cb, copy)) {
+							free(copy);
+						}
+					}
+				}
+			}
 			if (n > 0) {
 				updated++;
 				// Post incremental update after first 3 feeds so user sees items quickly.
@@ -1174,11 +1268,15 @@ static void sync_start_if_needed(bool force) {
 		return;
 	}
 	for (int i = 0; i < n_subs && batch->count < 20; i++) {
+		bool need_art = (!subs[i].image[0] || art_url_failed_online(subs[i].image)) && !meta_heal_tried(subs[i].id);
 		if (force) {
 			podcaststore_cache_invalidate(subs[i].id);
 			podcastrss_invalidate(subs[i].id);
 		}
-		if (force || !podcaststore_cache_is_fresh(subs[i].id, PODCASTSTORE_CACHE_TTL_SECS)) {
+		if (force || need_art || !podcaststore_cache_is_fresh(subs[i].id, PODCASTSTORE_CACHE_TTL_SECS)) {
+			if (need_art) {
+				meta_heal_mark(subs[i].id);
+			}
 			batch->ids[batch->count++] = subs[i].id;
 		}
 	}
@@ -1816,9 +1914,37 @@ static int show_item_count;
 static podcastcard_show_t local_card_shows[PODCASTCARD_MAX_SHOWS];
 static int local_card_count;
 
+static bool show_local_cover_path(const char *title, char *out, size_t size) {
+	const char *dl_root = podcastdl_root();
+	if (!dl_root || !dl_root[0] || !title || !title[0]) {
+		return false;
+	}
+	char folder_name[128];
+	podcastdl_safe_name(title, "Podcast", folder_name, sizeof(folder_name));
+	static const char *const EXTS[] = {"jpg", "png"};
+	for (int i = 0; i < 2; i++) {
+		snprintf(out, size, "%s/%s/cover.%s", dl_root, folder_name, EXTS[i]);
+		struct stat st;
+		if (stat(out, &st) == 0 && st.st_size > 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void shows_apply_art(void) {
+	bool online_now = !offline && network_up();
+
 	if (hero_has_state && shows_hero_img) {
-		const lv_image_dsc_t *dsc = art_get_or_request(hero_art_url, SHOW_HERO_COVER);
+		const char *hero_src = NULL;
+		char local_cover[512];
+		if (hero_art_url[0] && (qobuzart_is_cached(hero_art_url) ||
+								(online_now && !art_url_failed_online(hero_art_url)))) {
+			hero_src = hero_art_url;
+		} else if (show_local_cover_path(hero_state.show, local_cover, sizeof(local_cover))) {
+			hero_src = local_cover;
+		}
+		const lv_image_dsc_t *dsc = hero_src ? art_get_or_request(hero_src, SHOW_HERO_COVER) : NULL;
 		if (dsc) {
 			set_img_cover(shows_hero_img, dsc, 12);
 		} else {
@@ -1830,17 +1956,84 @@ static void shows_apply_art(void) {
 	int card_w = (scr_w - 2 * pad - GRID_GAP) / 2;
 	int decode_sz = card_w > 180 ? 180 : card_w;
 
+	int first_idx = 0;
+	int last_idx = show_item_count - 1;
+	// When the user follows more shows than ART_CACHE_CAP can hold at once,
+	// bind covers only around the visible viewport so LRU eviction never
+	// thrashes or drops visible artwork.
+	if (show_item_count > ART_CACHE_CAP - 4 && view_shows && shows_grid_cont) {
+		int row_pitch = SHOW_CARD_COVER_H + 8 + lv_font_get_line_height(&font_ui_20) + 16;
+		int scroll_y = (int)lv_obj_get_scroll_y(view_shows);
+		int view_h = (int)lv_obj_get_height(view_shows);
+		if (view_h <= 0) {
+			view_h = 640;
+		}
+		int grid_top = (int)lv_obj_get_y(shows_grid_cont);
+		int rel_top = scroll_y - grid_top;
+		int first_row = (rel_top / row_pitch) - 2;
+		int last_row = ((rel_top + view_h) / row_pitch) + 2;
+		if (first_row < 0) first_row = 0;
+		first_idx = first_row * 2;
+		last_idx = (last_row + 1) * 2 - 1;
+		if (last_idx >= show_item_count) last_idx = show_item_count - 1;
+		// Never exceed ART_CACHE_CAP - 4 simultaneously requested shows.
+		if (last_idx - first_idx + 1 > ART_CACHE_CAP - 4) {
+			last_idx = first_idx + (ART_CACHE_CAP - 5);
+		}
+	}
+
 	for (int i = 0; i < show_item_count; i++) {
 		show_grid_item_t *it = &show_items[i];
 		if (!it->img) {
 			continue;
 		}
-		const lv_image_dsc_t *dsc = art_get_or_request(it->feed.image, decode_sz);
+		if (i < first_idx || i > last_idx) {
+			set_img_placeholder(it->img, 16);
+			continue;
+		}
+		const char *src = NULL;
+		char local_cover[512];
+		if (it->feed.image[0] && (qobuzart_is_cached(it->feed.image) ||
+								  (online_now && !art_url_failed_online(it->feed.image)))) {
+			src = it->feed.image;
+		} else if (show_local_cover_path(it->feed.title, local_cover, sizeof(local_cover))) {
+			src = local_cover;
+		}
+		const lv_image_dsc_t *dsc = src ? art_get_or_request(src, decode_sz) : NULL;
 		if (dsc) {
 			set_img_cover(it->img, dsc, 16);
 		} else {
 			set_img_placeholder(it->img, 16);
 		}
+	}
+}
+
+static void shows_scroll_cb(lv_event_t *e) {
+	(void)e;
+	if (show_item_count > ART_CACHE_CAP - 4) {
+		shows_apply_art();
+	}
+}
+
+static void shows_sync_meta_applied(const podcast_feed_t *meta) {
+	if (!meta || !meta->image[0]) {
+		return;
+	}
+	bool updated = false;
+	for (int i = 0; i < show_item_count; i++) {
+		if (show_items[i].feed.id != meta->id) {
+			continue;
+		}
+		const char *cur = show_items[i].feed.image;
+		if (!cur[0] || (strcmp(cur, meta->image) != 0 && art_url_failed_online(cur))) {
+			podcastsubs_set_image(meta->id, meta->image);
+			snprintf(show_items[i].feed.image, sizeof(show_items[i].feed.image), "%s", meta->image);
+			updated = true;
+		}
+		break;
+	}
+	if (updated && lv_screen_active() == podcast_screen && active_tab == PODCAST_TAB_SHOWS) {
+		shows_apply_art();
 	}
 }
 
@@ -2121,7 +2314,19 @@ static void reload_shows_tab(void) {
 	bool empty_all = (show_item_count == 0 && !show_local);
 	lv_obj_set_hidden(shows_empty_box, !empty_all);
 
+	if (show_item_count > ART_CACHE_CAP - 4 && view_shows) {
+		lv_obj_update_layout(view_shows);
+	}
 	shows_apply_art();
+
+	if (!offline && network_up()) {
+		for (int i = 0; i < show_item_count; i++) {
+			if (!show_items[i].feed.image[0] && !meta_heal_tried(show_items[i].feed.id)) {
+				sync_start_if_needed(false);
+				break;
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -3537,6 +3742,37 @@ static bool refresh_notes(void) {
 // Art Memory Cleanup & Screen Lifecycle
 // ---------------------------------------------------------------------------
 
+static void art_detach_dsc(const lv_image_dsc_t *dsc) {
+	if (!dsc) {
+		return;
+	}
+	if (shows_hero_img && lv_image_get_src(shows_hero_img) == dsc) {
+		set_img_placeholder(shows_hero_img, 12);
+	}
+	for (int i = 0; i < show_item_count; i++) {
+		if (show_items[i].img && lv_image_get_src(show_items[i].img) == dsc) {
+			set_img_placeholder(show_items[i].img, 16);
+		}
+	}
+	for (int i = 0; i < pl_card_count; i++) {
+		for (int t = 0; t < 4; t++) {
+			if (pl_cards[i].tiles[t] && lv_image_get_src(pl_cards[i].tiles[t]) == dsc) {
+				set_img_placeholder(pl_cards[i].tiles[t], 0);
+			}
+		}
+	}
+	for (int i = 0; i < DISC_POOL; i++) {
+		if (disc_rows[i].img && lv_image_get_src(disc_rows[i].img) == dsc) {
+			set_img_placeholder(disc_rows[i].img, 10);
+		}
+	}
+	for (int t = 0; t < 4; t++) {
+		if (pld_tiles[t] && lv_image_get_src(pld_tiles[t]) == dsc) {
+			set_img_placeholder(pld_tiles[t], 0);
+		}
+	}
+}
+
 static void art_drop_all(void) {
 	for (int s = 0; s < ART_SLOT_COUNT; s++) {
 		art_release_slot(s);
@@ -3569,9 +3805,14 @@ static void hub_loaded_cb(lv_event_t *e) {
 	if (art_drop_timer) {
 		lv_timer_pause(art_drop_timer);
 	}
+	qobuzart_set_root(podcast_card_root());
+	podcastsubs_reload_if_replaced();
 	states_seen = podcaststate_revision();
 	if (!refresh_notes()) {
 		return;
+	}
+	if (!offline && network_up()) {
+		art_clear_failed();
 	}
 	select_tab(active_tab, true);
 }
@@ -3591,6 +3832,10 @@ static void wifi_watch_cb(lv_timer_t *timer) {
 	}
 	bool up = network_up();
 	if (up != note_network_up) {
+		if (up) {
+			art_clear_failed();
+			meta_healed_count = 0;
+		}
 		if (refresh_notes()) {
 			select_tab(active_tab, true);
 		}
@@ -4013,6 +4258,7 @@ static void build_shows_view(gui_config_t *cfg, int top, int height) {
 	lv_obj_set_scrollbar_mode(view_shows, LV_SCROLLBAR_MODE_AUTO);
 	lv_obj_set_flex_flow(view_shows, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_event_bubble(view_shows, true);
+	lv_obj_add_event_cb(view_shows, shows_scroll_cb, LV_EVENT_SCROLL, NULL);
 	player_sheet_attach_drag(view_shows, true);
 	switcher_attach_back_gesture(view_shows);
 
@@ -4948,10 +5194,11 @@ void podcastpage_init(gui_config_t *cfg) {
 	art_timer = lv_timer_create(art_poll_cb, 100, NULL);
 	lv_timer_pause(art_timer);
 
-	qobuzart_set_root(storage_sd_root());
-	podcastcache_set_root(storage_sd_root());
-	podcastsubs_set_root(storage_sd_root());
-	podcaststore_set_root(storage_sd_root());
+	const char *card_root = podcast_card_root();
+	qobuzart_set_root(card_root);
+	podcastcache_set_root(card_root);
+	podcastsubs_set_root(card_root);
+	podcaststore_set_root(card_root);
 
 	refresh_notes();
 }

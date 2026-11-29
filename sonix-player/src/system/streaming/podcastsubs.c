@@ -390,8 +390,12 @@ void podcastsubs_follow(const podcast_feed_t *given) {
 		if (subs[i].id == feed->id) {
 			char url[sizeof(subs[0].url)];
 			char genre[sizeof(subs[0].genre)];
+			char author[sizeof(subs[0].author)];
+			char image[sizeof(subs[0].image)];
 			snprintf(url, sizeof(url), "%s", subs[i].url);
 			snprintf(genre, sizeof(genre), "%s", subs[i].genre);
+			snprintf(author, sizeof(author), "%s", subs[i].author);
+			snprintf(image, sizeof(image), "%s", subs[i].image);
 			int episodes = subs[i].episode_count;
 			memmove(&subs[1], &subs[0], sizeof(subs[0]) * (size_t)i);
 			subs[0] = *feed;
@@ -400,6 +404,12 @@ void podcastsubs_follow(const podcast_feed_t *given) {
 			}
 			if (!subs[0].genre[0]) {
 				snprintf(subs[0].genre, sizeof(subs[0].genre), "%s", genre);
+			}
+			if (!subs[0].author[0]) {
+				snprintf(subs[0].author, sizeof(subs[0].author), "%s", author);
+			}
+			if (!subs[0].image[0]) {
+				snprintf(subs[0].image, sizeof(subs[0].image), "%s", image);
 			}
 			if (subs[0].episode_count <= 0) {
 				subs[0].episode_count = episodes;
@@ -487,6 +497,21 @@ void podcastsubs_set_url(long long feed_id, const char *url) {
 	}
 }
 
+void podcastsubs_set_image(long long feed_id, const char *image) {
+	if (!image || !image[0]) {
+		return;
+	}
+	for (int i = 0; i < subs_count; i++) {
+		if (subs[i].id == feed_id) {
+			if (strcmp(subs[i].image, image) != 0) {
+				snprintf(subs[i].image, sizeof(subs[i].image), "%s", image);
+				save();
+			}
+			return;
+		}
+	}
+}
+
 bool podcastsubs_is_followed_url(const char *url) {
 	if (!url || !url[0]) {
 		return false;
@@ -538,7 +563,7 @@ void podcastsubs_update(const podcast_feed_t *feed) {
 int podcastsubs_missing_details(long long *ids_out, int max) {
 	int n = 0;
 	for (int i = 0; i < subs_count && n < max; i++) {
-		if (!subs[i].url[0] || subs[i].episode_count <= 0) {
+		if (!subs[i].url[0] || !subs[i].image[0] || subs[i].episode_count <= 0) {
 			ids_out[n++] = subs[i].id;
 		}
 	}

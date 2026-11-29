@@ -57,6 +57,10 @@ int podcastsubs_missing_urls(long long *ids_out, int max);
 // Records a podcast's feed address, once the catalogue has given it.
 void podcastsubs_set_url(long long feed_id, const char *url);
 
+// Replaces a followed podcast's stored artwork address (used when healing a
+// stale or broken image URL from a freshly parsed RSS feed).
+void podcastsubs_set_image(long long feed_id, const char *image);
+
 // Whether a podcast with this feed address is followed.
 bool podcastsubs_is_followed_url(const char *url);
 

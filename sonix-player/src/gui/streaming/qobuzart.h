@@ -48,8 +48,13 @@ void qobuzart_set_root(const char *sd_root);
 // cancel the other's covers and draw them onto the other's rows.
 
 // Requests the cover at `url`, square, `size` pixels, for `slot`. Returns
-// immediately. Any earlier request on this slot is abandoned.
+// immediately. Any earlier request on this slot is abandoned. A local file
+// path starting with '/' is decoded directly without touching the network.
 void qobuzart_request(const void *owner, int slot, const char *url, int size);
+
+// True when `url` is already available on the card (either a local file path
+// or a downloaded image in `.local/qobuz-art`), so it can be loaded offline.
+bool qobuzart_is_cached(const char *url);
 
 // Forgets the slot: anything in flight is abandoned and anything ready is
 // freed. Does nothing when the slots are owned by someone else.
