@@ -44,6 +44,7 @@
 #include "src/system/streaming/qobuz.h"
 #include "src/system/streaming/tidal.h"
 #include "src/system/remote/dlna.h"
+#include "src/system/remote/tvcast.h"
 #include "src/system/gearboy/gbdb.h"
 #include "src/system/gearboy/gearboy.h"
 #include "src/system/remote/sonixlink.h"
@@ -2183,6 +2184,7 @@ int main(int argc, char **argv) {
 	podcaststate_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
 	// And where a track arriving over DLNA lands: same card, same reason.
 	dlna_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
+	tvcast_init();
 	// And where the emulator looks for Games/GB and Games/GBC. Unlike the
 	// lines above this uses gui_cfg.sd_root_path and not storage_sd_root():
 	// those write a cache, which belongs on the real card, while games are

@@ -22,6 +22,8 @@
 #include "src/gui/shell/quickpanel.h"
 #include "src/gui/shell/scrolltext.h"
 #include "src/gui/nowplaying/trackmenu.h"
+#include "src/gui/nowplaying/tvcastpicker.h"
+#include "src/system/remote/tvcast.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
@@ -201,6 +203,10 @@ static lv_obj_t *prev_btn_obj;
 static lv_obj_t *next_btn_obj;
 static lv_obj_t *more_btn_obj;
 static lv_obj_t *more_btn_icon; // ellipsis on a track, chapters on a book
+static lv_obj_t *cast_btn_obj;
+static lv_obj_t *cast_btn_icon;
+
+static void update_cast_button(void);
 static lv_obj_t *repeat_btn_obj;
 static lv_obj_t *speed_btn_obj;	 // stands in the repeat button's place on a book
 static lv_obj_t *speed_btn_icon;
@@ -1127,6 +1133,7 @@ static void paint_transport_tint(void) {
 	}
 	if (repeat_btn_icon) {
 		update_repeat_button();
+	update_cast_button();
 	}
 	update_speed_button();
 	// The progress bar, which Waveform hides under the shape of the track.
@@ -3007,6 +3014,7 @@ static void apply_layout(void) {
 
 	paint_alt_tint();
 	bar_over_player_update(); // Studio's bar blurs nothing of its own
+	update_cast_button();
 }
 
 // Decides which arrangement the thing now playing gets, and moves the pieces
@@ -3513,6 +3521,7 @@ static void player_refresh_theme(void) {
 	lv_obj_set_style_bg_color(progress_slider, chrome_accent(), LV_PART_KNOB);
 	set_over_cover(chrome_over_cover); // repaints the play disc for the new palette
 	update_repeat_button();
+	update_cast_button();
 	update_speed_button();
 
 	device_state_t state;
@@ -4142,6 +4151,47 @@ static void update_progress(void) {
 		handle_track_finished();
 	}
 
+	// Handle remote-control actions sent back from a connected TV (DACP / AirPlay remote).
+	tvcast_remote_cmd_t rcmd = tvcast_take_remote_cmd();
+	if (rcmd != TVCAST_REMOTE_NONE) {
+		switch (rcmd) {
+		case TVCAST_REMOTE_PLAYPAUSE:
+			device_state_toggle_play_pause();
+			break;
+		case TVCAST_REMOTE_PLAY:
+			if (tvcast_get_playback_status() != AUDIO_STATUS_PLAYING) {
+				device_state_toggle_play_pause();
+			}
+			break;
+		case TVCAST_REMOTE_PAUSE:
+			if (tvcast_get_playback_status() == AUDIO_STATUS_PLAYING) {
+				device_state_toggle_play_pause();
+			}
+			break;
+		case TVCAST_REMOTE_STOP:
+			device_state_stop();
+			break;
+		case TVCAST_REMOTE_NEXT:
+			if (device_state_next(NULL, 0)) {
+				refresh_now_playing();
+			}
+			break;
+		case TVCAST_REMOTE_PREV:
+			if (device_state_prev(NULL, 0)) {
+				refresh_now_playing();
+			}
+			break;
+		case TVCAST_REMOTE_VOL_UP:
+			device_state_change_volume_percent(5);
+			break;
+		case TVCAST_REMOTE_VOL_DOWN:
+			device_state_change_volume_percent(-5);
+			break;
+		default:
+			break;
+		}
+	}
+
 	device_state_t state;
 	device_state_get(&state);
 
@@ -4495,6 +4545,7 @@ static void repeat_btn_event_cb(lv_event_t *e) {
 	(void)e;
 	playlist_cycle_mode();
 	update_repeat_button();
+	update_cast_button();
 }
 
 static void progress_slider_event_cb(lv_event_t *e) {
@@ -4697,6 +4748,33 @@ void player_refresh_artist(void) {
 // Public face of refresh_now_playing, for callers that started playback
 // through device_state themselves (the library lists hand over a whole
 // queue rather than a single file).
+static void cast_btn_event_cb(lv_event_t *e) {
+	(void)e;
+	if (player_sheet_drag_active()) {
+		return;
+	}
+	tvcastpicker_open();
+}
+
+static void update_cast_button(void) {
+	if (!cast_btn_obj || !cast_btn_icon) {
+		return;
+	}
+	bool hide = (layout_choice == PLAYER_LAYOUT_PIXEL) || live_mode;
+	lv_obj_set_hidden(cast_btn_obj, hide);
+	if (hide) {
+		return;
+	}
+	int right_pad = layout_studio_now ? (STUDIO_MARGIN + 60) : 16;
+	lv_obj_set_pos(cast_btn_obj, cover_box_w - right_pad - 44, back_btn_centre_y() - 22);
+	bool on = tvcast_is_active();
+	bool conn = tvcast_is_connected();
+	lv_obj_set_style_bg_color(cast_btn_obj, on ? theme()->accent : lv_color_black(), 0);
+	lv_obj_set_style_bg_opa(cast_btn_obj, on ? LV_OPA_COVER : LV_OPA_40, 0);
+	tvcast_icon_set_style(cast_btn_icon, lv_color_white(), conn);
+	lv_obj_move_foreground(cast_btn_obj);
+}
+
 void player_refresh_now_playing(void) {
 	refresh_now_playing();
 
@@ -4704,6 +4782,7 @@ void player_refresh_now_playing(void) {
 	// the favourites shuffle button forces shuffle on its way in -- so the
 	// repeat/shuffle glyph is refreshed here too, not only when it is tapped.
 	update_repeat_button();
+	update_cast_button();
 
 	device_state_t state;
 	device_state_get(&state);
@@ -5363,7 +5442,8 @@ void player_init(gui_config_t *cfg) {
 
 	repeat_btn_icon = lv_image_create(repeat_btn);
 	lv_obj_center(repeat_btn_icon);
-	update_repeat_button(); // the icon for the mode already in force
+	update_repeat_button();
+	update_cast_button(); // the icon for the mode already in force
 
 	// The playback-speed gauge, in exactly the same corner: on a book the
 	// repeat mode is meaningless and the speed is the thing worth reaching,
@@ -5670,6 +5750,21 @@ void player_init(gui_config_t *cfg) {
 	studio_quality_icon = lv_image_create(studio_quality);
 
 	lyrics_build();
+
+	// Floating Cast-to-TV button in the top-right corner of Standard/Alt/Studio
+	// layouts (Pixel Player embeds its Cast chip in its bottom tray).
+	cast_btn_obj = lv_button_create(player_screen);
+	lv_obj_remove_style_all(cast_btn_obj);
+	lv_obj_set_ignore_layout(cast_btn_obj, true);
+	lv_obj_set_size(cast_btn_obj, 44, 44);
+	lv_obj_set_style_radius(cast_btn_obj, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_bg_color(cast_btn_obj, lv_color_black(), 0);
+	lv_obj_set_style_bg_opa(cast_btn_obj, LV_OPA_40, 0);
+	lv_obj_set_style_opa(cast_btn_obj, LV_OPA_70, LV_STATE_PRESSED);
+	lv_obj_set_ext_click_area(cast_btn_obj, CORNER_BTN_EXT_CLICK);
+	lv_obj_add_event_cb(cast_btn_obj, cast_btn_event_cb, LV_EVENT_CLICKED, NULL);
+	cast_btn_icon = tvcast_icon_create(cast_btn_obj, 24, lv_color_white());
+	lv_obj_center(cast_btn_icon);
 
 	// Last, so it is above the artwork: an invisible strip exactly where the
 	// status bar would be, owning the pull-down that opens the control centre.

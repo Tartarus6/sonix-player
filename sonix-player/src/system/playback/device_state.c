@@ -14,6 +14,7 @@
 #include "src/system/playback/playhistory.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/remote/dlna.h"
+#include "src/system/remote/tvcast.h"
 #include "src/system/streaming/podcast.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcaststate.h"
@@ -254,6 +255,17 @@ void device_state_get(device_state_t *out) {
 			snprintf(out->metadata.artist, sizeof(out->metadata.artist), "%s", tr("connecting"));
 		}
 		out->metadata.has_tags = true;
+	} else if (tvcast_is_active()) {
+		out->status = tvcast_get_playback_status();
+		snprintf(out->current_file, sizeof(out->current_file), "%s", current_metadata_file);
+		tvcast_get_progress(&out->progress_current_secs, &out->progress_total_secs);
+		double scrub = 0;
+		if (out->progress_total_secs > 0 && device_state_scrub_active(&scrub)) {
+			out->progress_current_secs = scrub;
+		}
+		out->stream_sample_rate = 0;
+		out->stream_channels = 2;
+		out->metadata = current_metadata;
 	} else {
 		out->status = audio_get_status();
 		audio_get_current_file(out->current_file, sizeof(out->current_file));
@@ -286,7 +298,7 @@ void device_state_get(device_state_t *out) {
 	out->battery_percent[sizeof(out->battery_percent) - 1] = '\0';
 	out->battery_charging = read_battery_charging();
 
-	out->volume = get_volume_percent();
+	out->volume = tvcast_is_active() ? tvcast_get_volume() : get_volume_percent();
 }
 
 const song_metadata_t *device_state_loaded_metadata(const char **file_out) {
@@ -578,7 +590,9 @@ static void load_and_play_at(const char *filepath, double position) {
 	if (position <= 0) {
 		position = podcast_resume(current_metadata_file);
 	}
-	if (position > 0) {
+	if (tvcast_is_active()) {
+		tvcast_load_track(current_metadata_file, &current_metadata, position > 0 ? position : 0.0, false);
+	} else if (position > 0) {
 		audio_play_at(current_metadata_file, position);
 	} else {
 		audio_play(current_metadata_file);
@@ -610,7 +624,11 @@ static void load_paused(const char *filepath) {
 	replaygain_load(&current_metadata);
 	apply_track_speed();
 
-	audio_play_paused(current_metadata_file, 0);
+	if (tvcast_is_active()) {
+		tvcast_load_track(current_metadata_file, &current_metadata, 0.0, true);
+	} else {
+		audio_play_paused(current_metadata_file, 0);
+	}
 	note_started(false);
 	audiobook_suppress_rewind_once();
 
@@ -824,7 +842,11 @@ void device_state_play_file_at(const char *filepath, double position) {
 	replaygain_load(&current_metadata);
 	apply_track_speed();
 
-	audio_play_at(current_metadata_file, position);
+	if (tvcast_is_active()) {
+		tvcast_load_track(current_metadata_file, &current_metadata, position > 0 ? position : 0.0, false);
+	} else {
+		audio_play_at(current_metadata_file, position);
+	}
 	note_started(false);
 
 	queue_persist();
@@ -1473,9 +1495,32 @@ bool device_state_prev(char *out_path, size_t out_size) {
 	return true;
 }
 
-bool device_state_take_completion(void) { return audio_take_completion(); }
+bool device_state_take_completion(void) {
+	if (tvcast_is_active()) {
+		return tvcast_take_completion();
+	}
+	return audio_take_completion();
+}
 
 audio_status_t device_state_toggle_play_pause(void) {
+	if (tvcast_is_active()) {
+		switch (tvcast_get_playback_status()) {
+		case AUDIO_STATUS_PLAYING:
+			tvcast_pause();
+			return AUDIO_STATUS_PAUSED;
+		case AUDIO_STATUS_PAUSED:
+			playhistory_resumed();
+			tvcast_play();
+			return AUDIO_STATUS_PLAYING;
+		case AUDIO_STATUS_STOPPED:
+		default:
+			if (current_metadata_file[0]) {
+				tvcast_load_track(current_metadata_file, &current_metadata, 0.0, false);
+				return AUDIO_STATUS_PLAYING;
+			}
+			return AUDIO_STATUS_STOPPED;
+		}
+	}
 	// A live stream cannot be paused: there is no position to come back to,
 	// and starting again means reconnecting. Whoever pressed play/pause --
 	// the player's button, the control centre, the physical key -- means
@@ -1582,7 +1627,11 @@ bool device_state_scrub_active(double *position_out) {
 void device_state_scrub_by(double delta) {
 	double current = 0;
 	double total = 0;
-	audio_get_progress(&current, &total);
+	if (tvcast_is_active()) {
+		tvcast_get_progress(&current, &total);
+	} else {
+		audio_get_progress(&current, &total);
+	}
 	if (total <= 0) {
 		return; // nothing with a length to run through: a live stream
 	}
@@ -1626,10 +1675,16 @@ void device_state_scrub_commit(void) {
 }
 
 void device_state_seek(double seconds) {
-	// A seek from anywhere else -- the slider, the queue -- ends a scrub that
-	// was still open, or the interface would go on drawing a thumb that no
-	// longer means anything.
 	scrub_cancel();
+
+	if (tvcast_is_active()) {
+		if (tvcast_get_playback_status() == AUDIO_STATUS_STOPPED && current_metadata_file[0]) {
+			tvcast_load_track(current_metadata_file, &current_metadata, seconds, false);
+		} else {
+			tvcast_seek(seconds);
+		}
+		return;
+	}
 
 	// If playback already ended, restart the current track first so seeking
 	// (e.g. dragging the slider or hitting prev) resumes playback intuitively
@@ -1641,14 +1696,85 @@ void device_state_seek(double seconds) {
 	audio_seek(seconds);
 }
 
-void device_state_stop(void) { audio_stop(); }
+void device_state_stop(void) {
+	if (tvcast_is_active()) {
+		tvcast_stop();
+		return;
+	}
+	audio_stop();
+}
 
-void device_state_set_volume(long volume) { set_volume(volume); }
+void device_state_set_volume(long volume) {
+	if (tvcast_is_active()) {
+		tvcast_set_volume((int)volume);
+		return;
+	}
+	set_volume(volume);
+}
 
-void device_state_change_volume(long amount) { change_volume(amount); }
+void device_state_change_volume(long amount) {
+	if (tvcast_is_active()) {
+		tvcast_set_volume(tvcast_get_volume() + (int)amount);
+		return;
+	}
+	change_volume(amount);
+}
 
-int device_state_get_volume_percent(void) { return get_volume_percent(); }
+int device_state_get_volume_percent(void) {
+	if (tvcast_is_active()) {
+		return tvcast_get_volume();
+	}
+	return get_volume_percent();
+}
 
-void device_state_change_volume_percent(int delta) { change_volume_percent(delta); }
+void device_state_change_volume_percent(int delta) {
+	if (tvcast_is_active()) {
+		tvcast_set_volume(tvcast_get_volume() + delta);
+		return;
+	}
+	change_volume_percent(delta);
+}
+
+void device_state_tvcast_connect(const tvcast_device_t *dev) {
+	if (!dev) {
+		return;
+	}
+	double pos = 0.0, total = 0.0;
+	bool was_paused = false;
+	bool had_track = current_metadata_file[0] != '\0' && !radio_is_active();
+	if (tvcast_is_active()) {
+		tvcast_get_progress(&pos, &total);
+		was_paused = tvcast_get_playback_status() == AUDIO_STATUS_PAUSED;
+	} else {
+		audio_status_t st = audio_get_status();
+		audio_get_progress(&pos, &total);
+		was_paused = st == AUDIO_STATUS_PAUSED;
+		audio_stop();
+	}
+	if (!tvcast_connect(dev)) {
+		return;
+	}
+	if (had_track) {
+		tvcast_load_track(current_metadata_file, &current_metadata, pos, was_paused);
+	}
+}
+
+void device_state_tvcast_disconnect(void) {
+	if (!tvcast_is_active()) {
+		return;
+	}
+	double pos = 0.0, total = 0.0;
+	tvcast_get_progress(&pos, &total);
+	audio_status_t st = tvcast_get_playback_status();
+	tvcast_disconnect();
+
+	if (current_metadata_file[0] && !radio_is_active()) {
+		if (st == AUDIO_STATUS_PLAYING) {
+			audio_play_at(current_metadata_file, pos);
+		} else if (st == AUDIO_STATUS_PAUSED) {
+			audio_play_paused(current_metadata_file, pos);
+		}
+	}
+}
 
 void device_state_refresh_battery(void) { sync_battery_from_sysfs(); }
