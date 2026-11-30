@@ -10,6 +10,7 @@
 #include "src/system/core/utils.h"
 #include "src/system/db/sqlite3.h"
 #include "src/system/streaming/podcastrss.h"
+#include "src/system/streaming/podcaststore.h"
 
 // Followed podcasts, in an SQLite database: <card>/.local/podcast.db.
 //
@@ -83,6 +84,23 @@ static void add_episodes_column(sqlite3 *db) {
 	}
 }
 
+static void add_genre_column(sqlite3 *db) {
+	sqlite3_stmt *stmt = NULL;
+	bool found = false;
+	if (sqlite3_prepare_v2(db, "PRAGMA table_info(PODCAST_SUBS)", -1, &stmt, NULL) == SQLITE_OK) {
+		while (sqlite3_step(stmt) == SQLITE_ROW) {
+			const char *name = (const char *)sqlite3_column_text(stmt, 1);
+			if (name && strcmp(name, "genre") == 0) {
+				found = true;
+			}
+		}
+		sqlite3_finalize(stmt);
+	}
+	if (!found) {
+		exec(db, "ALTER TABLE PODCAST_SUBS ADD COLUMN genre TEXT DEFAULT ''");
+	}
+}
+
 static sqlite3 *open_db(void) {
 	if (!db_path[0]) {
 		return NULL;
@@ -108,6 +126,7 @@ static sqlite3 *open_db(void) {
 			 "followed_at INTEGER DEFAULT 0)");
 	add_url_column(db);
 	add_episodes_column(db);
+	add_genre_column(db);
 	exec(db, "CREATE TABLE IF NOT EXISTS PODCAST_RSS(id INTEGER PRIMARY KEY, url TEXT)");
 	return db;
 }
@@ -129,8 +148,8 @@ static void save(void) {
 
 	sqlite3_stmt *stmt = NULL;
 	if (sqlite3_prepare_v2(db,
-						   "INSERT INTO PODCAST_SUBS(id,title,author,image,followed_at,url,episodes) "
-						   "VALUES(?,?,?,?,?,?,?)",
+						   "INSERT INTO PODCAST_SUBS(id,title,author,image,followed_at,url,episodes,genre) "
+						   "VALUES(?,?,?,?,?,?,?,?)",
 						   -1, &stmt, NULL) == SQLITE_OK) {
 		for (int i = 0; i < subs_count; i++) {
 			sqlite3_bind_int64(stmt, 1, (sqlite3_int64)subs[i].id);
@@ -142,6 +161,7 @@ static void save(void) {
 			sqlite3_bind_int(stmt, 5, subs_count - i);
 			sqlite3_bind_text(stmt, 6, subs[i].url, -1, SQLITE_STATIC);
 			sqlite3_bind_int(stmt, 7, subs[i].episode_count);
+			sqlite3_bind_text(stmt, 8, subs[i].genre, -1, SQLITE_STATIC);
 			if (sqlite3_step(stmt) != SQLITE_DONE) {
 				fprintf(stderr, "podcastsubs: insert failed: %s\n", sqlite3_errmsg(db));
 			}
@@ -156,12 +176,13 @@ static void save(void) {
 
 static void load(void) {
 	subs_count = 0;
+	bool migrated = false;
 	sqlite3 *db = open_db();
 	if (!db) {
 		return;
 	}
 	sqlite3_stmt *stmt = NULL;
-	if (sqlite3_prepare_v2(db, "SELECT id,title,author,image,url,episodes FROM PODCAST_SUBS ORDER BY followed_at DESC",
+	if (sqlite3_prepare_v2(db, "SELECT id,title,author,image,url,episodes,genre FROM PODCAST_SUBS ORDER BY followed_at DESC",
 						   -1, &stmt, NULL) == SQLITE_OK) {
 		while (subs_count < PODCASTSUBS_MAX && sqlite3_step(stmt) == SQLITE_ROW) {
 			podcast_feed_t feed = {0};
@@ -173,11 +194,33 @@ static void load(void) {
 			const char *author = (const char *)sqlite3_column_text(stmt, 2);
 			const char *image = (const char *)sqlite3_column_text(stmt, 3);
 			const char *url = (const char *)sqlite3_column_text(stmt, 4);
+			const char *genre = (const char *)sqlite3_column_text(stmt, 6);
 			snprintf(feed.title, sizeof(feed.title), "%s", title ? title : "");
 			snprintf(feed.author, sizeof(feed.author), "%s", author ? author : "");
 			snprintf(feed.image, sizeof(feed.image), "%s", image ? image : "");
 			snprintf(feed.url, sizeof(feed.url), "%s", url ? url : "");
+			snprintf(feed.genre, sizeof(feed.genre), "%s", genre ? genre : "");
 			feed.episode_count = sqlite3_column_int(stmt, 5);
+			// Followed while the catalogue was Podcast Index: that number can no
+			// longer be looked up, but with its feed address the podcast is the
+			// same one under the id the iTunes catalogue gives it now
+			// (podcast.h). Without an address it stays as it was, and opening
+			// it says it is gone.
+			if (!podcastrss_is_id(feed.id) && feed.url[0]) {
+				long long moved = podcastrss_feed_id(feed.url);
+				bool dup = false;
+				for (int k = 0; k < subs_count && !dup; k++) {
+					dup = subs[k].id == moved;
+				}
+				migrated = true;
+				if (dup) {
+					continue; // already followed under the new id
+				}
+				feed.id = moved;
+			} else if (!podcastrss_is_id(feed.id)) {
+				printf("podcastsubs: \"%s\" was followed by its Podcast Index id with no feed address; "
+					   "it cannot be opened any more\n", feed.title);
+			}
 			// A podcast read from its feed is found again by this address.
 			podcastrss_remember(feed.id, feed.url);
 			subs[subs_count++] = feed;
@@ -185,6 +228,11 @@ static void load(void) {
 		sqlite3_finalize(stmt);
 	}
 	sqlite3_close(db);
+	if (migrated) {
+		printf("podcastsubs: moved the followed podcasts from Podcast Index ids to feed ids\n");
+		save(); // rewrites the table, and reads the file identity again
+		return;
+	}
 	file_identity_read(db_path, &db_identity);
 }
 
@@ -341,12 +389,27 @@ void podcastsubs_follow(const podcast_feed_t *given) {
 	for (int i = 0; i < subs_count; i++) {
 		if (subs[i].id == feed->id) {
 			char url[sizeof(subs[0].url)];
+			char genre[sizeof(subs[0].genre)];
+			char author[sizeof(subs[0].author)];
+			char image[sizeof(subs[0].image)];
 			snprintf(url, sizeof(url), "%s", subs[i].url);
+			snprintf(genre, sizeof(genre), "%s", subs[i].genre);
+			snprintf(author, sizeof(author), "%s", subs[i].author);
+			snprintf(image, sizeof(image), "%s", subs[i].image);
 			int episodes = subs[i].episode_count;
 			memmove(&subs[1], &subs[0], sizeof(subs[0]) * (size_t)i);
 			subs[0] = *feed;
 			if (!subs[0].url[0]) {
 				snprintf(subs[0].url, sizeof(subs[0].url), "%s", url);
+			}
+			if (!subs[0].genre[0]) {
+				snprintf(subs[0].genre, sizeof(subs[0].genre), "%s", genre);
+			}
+			if (!subs[0].author[0]) {
+				snprintf(subs[0].author, sizeof(subs[0].author), "%s", author);
+			}
+			if (!subs[0].image[0]) {
+				snprintf(subs[0].image, sizeof(subs[0].image), "%s", image);
 			}
 			if (subs[0].episode_count <= 0) {
 				subs[0].episode_count = episodes;
@@ -380,6 +443,7 @@ void podcastsubs_unfollow(long long feed_id) {
 		memmove(&subs[i], &subs[i + 1], sizeof(subs[0]) * (size_t)(subs_count - i - 1));
 		subs_count--;
 		save();
+		podcaststore_cache_prune_feed(feed_id);
 		return;
 	}
 }
@@ -433,6 +497,21 @@ void podcastsubs_set_url(long long feed_id, const char *url) {
 	}
 }
 
+void podcastsubs_set_image(long long feed_id, const char *image) {
+	if (!image || !image[0]) {
+		return;
+	}
+	for (int i = 0; i < subs_count; i++) {
+		if (subs[i].id == feed_id) {
+			if (strcmp(subs[i].image, image) != 0) {
+				snprintf(subs[i].image, sizeof(subs[i].image), "%s", image);
+				save();
+			}
+			return;
+		}
+	}
+}
+
 bool podcastsubs_is_followed_url(const char *url) {
 	if (!url || !url[0]) {
 		return false;
@@ -470,6 +549,10 @@ void podcastsubs_update(const podcast_feed_t *feed) {
 			snprintf(subs[i].image, sizeof(subs[i].image), "%s", feed->image);
 			changed = true;
 		}
+		if (!subs[i].genre[0] && feed->genre[0]) {
+			snprintf(subs[i].genre, sizeof(subs[i].genre), "%s", feed->genre);
+			changed = true;
+		}
 		if (changed) {
 			save();
 		}
@@ -480,7 +563,7 @@ void podcastsubs_update(const podcast_feed_t *feed) {
 int podcastsubs_missing_details(long long *ids_out, int max) {
 	int n = 0;
 	for (int i = 0; i < subs_count && n < max; i++) {
-		if (!subs[i].url[0] || subs[i].episode_count <= 0) {
+		if (!subs[i].url[0] || !subs[i].image[0] || subs[i].episode_count <= 0) {
 			ids_out[n++] = subs[i].id;
 		}
 	}

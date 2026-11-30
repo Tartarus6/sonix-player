@@ -9,16 +9,18 @@
 #include <sys/stat.h>
 
 #include "src/system/net/http.h"
+#ifndef HOST_BUILD
+#include "src/system/net/wifi.h"
+#endif
 #include "src/system/core/md5.h"
 #include "src/system/core/utils.h"
 
 #define ART_DIR ".local/qobuz-art"
 #define ART_TIMEOUT_SECS 15
-// Four megabytes, matching the player's own cover loader
-// (podcastcache_write_sidecars). The two limits have to agree: podcasts
-// routinely publish 3000x3000 covers, and a lower limit here would drop from
-// the list an image the player still shows.
-#define ART_MAX_BYTES (4 * 1024 * 1024)
+// Eight megabytes, matching podcastcache and podcastdl: podcasts routinely
+// publish 3000x3000 covers that exceed 4 MB, and http_get() truncates at the
+// limit while still returning true.
+#define ART_MAX_BYTES (8 * 1024 * 1024)
 
 typedef struct {
 	char url[QOBUZART_URL_MAX];
@@ -91,13 +93,45 @@ static bool ensure_dir(void) {
 	return mkdir(dir, 0777) == 0 || errno == EEXIST;
 }
 
+static bool network_available(void) {
+#ifdef HOST_BUILD
+	return true;
+#else
+	wifi_status_t status;
+	wifi_get_status(&status);
+	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
+#endif
+}
+
+bool qobuzart_is_cached(const char *url) {
+	if (!url || !url[0]) {
+		return false;
+	}
+	if (url[0] == '/') {
+		struct stat st;
+		return stat(url, &st) == 0 && st.st_size > 0;
+	}
+	char path[600];
+	struct stat st;
+	return art_path(url, path, sizeof(path)) && stat(path, &st) == 0 && st.st_size > 0;
+}
+
 // Downloads unless already cached. Written to a temporary and renamed: a
 // half-written image -- power loss, network drop -- would otherwise stay there
 // forever, rejected by the decoder on every load.
-static bool fetch(const char *url, const char *path) {
+static bool fetch(const char *url, const char *path, bool *from_cache) {
+	if (from_cache) {
+		*from_cache = false;
+	}
 	struct stat st;
 	if (stat(path, &st) == 0 && st.st_size > 0) {
+		if (from_cache) {
+			*from_cache = true;
+		}
 		return true;
+	}
+	if (!network_available()) {
+		return false;
 	}
 	if (!ensure_dir()) {
 		return false;
@@ -111,6 +145,13 @@ static bool fetch(const char *url, const char *path) {
 		// answered 403, or the certificate failed to verify.
 		const char *why = http_last_error();
 		fprintf(stderr, "art: '%s' not downloaded: %s\n", url, why && why[0] ? why : "no reason reported");
+		free(body);
+		return false;
+	}
+	if (len >= ART_MAX_BYTES) {
+		// http_get() truncates at the limit while returning true; do not write
+		// a cut-off image into the persistent disk cache.
+		fprintf(stderr, "art: '%s' exceeds %d byte limit, skipping\n", url, ART_MAX_BYTES);
 		free(body);
 		return false;
 	}
@@ -173,12 +214,25 @@ static void *worker_main(void *arg) {
 		cover_image_t image;
 		memset(&image, 0, sizeof(image));
 		bool found = false;
-		if (art_path(url, path, sizeof(path)) && fetch(url, path)) {
-			found = cover_load_image_file(path, size, size, COVER_FIT_COVER, &image);
-			if (!found) {
-				// Downloaded but undecodable is a different fault from never
-				// downloaded, and both look like the same grey square.
-				fprintf(stderr, "art: '%s' downloaded but does not decode\n", path);
+		if (url[0] == '/') {
+			found = cover_load_image_file(url, size, size, COVER_FIT_COVER, &image);
+		} else {
+			bool from_cache = false;
+			if (art_path(url, path, sizeof(path)) && fetch(url, path, &from_cache)) {
+				found = cover_load_image_file(path, size, size, COVER_FIT_COVER, &image);
+				if (!found) {
+					// Drop corrupt or truncated cached files (e.g. from an older
+					// 4 MB cap) so they never poison future loads.
+					fprintf(stderr, "art: '%s' does not decode; removing cached file\n", path);
+					remove(path);
+					if (from_cache && fetch(url, path, &from_cache)) {
+						found = cover_load_image_file(path, size, size, COVER_FIT_COVER, &image);
+						if (!found) {
+							fprintf(stderr, "art: '%s' downloaded but does not decode\n", path);
+							remove(path);
+						}
+					}
+				}
 			}
 		}
 
