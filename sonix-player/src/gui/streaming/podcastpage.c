@@ -76,6 +76,8 @@
 #define PODCAST_QUEUE_MAX     (4 * PODCAST_LIMIT)
 
 #define BOTTOM_BAR_H          66
+#define OFFLINE_BANNER_H      42
+#define OFFLINE_BANNER_GAP    10
 #define CARD_RADIUS           18
 #define GRID_GAP              14
 
@@ -121,7 +123,12 @@ static lv_obj_t *btn_corner_primary_icon;
 static lv_obj_t *btn_corner_secondary;
 static lv_obj_t *btn_corner_secondary_icon;
 static lv_obj_t *offline_banner;
+static lv_obj_t *offline_icon;
 static lv_obj_t *offline_label;
+static lv_obj_t *offline_action_lbl;
+static lv_obj_t *offline_chevron;
+static int hub_content_top;
+static int hub_content_h;
 static lv_obj_t *note_label;
 static lv_obj_t *note_wifi_row;
 static lv_obj_t *busy_layer;
@@ -3700,6 +3707,9 @@ static void refresh_inline_dl_ui(void) {
 
 static void offline_banner_cb(lv_event_t *e) {
 	(void)e;
+	if (switcher_back_drag_active() || player_sheet_drag_active()) {
+		return;
+	}
 	if (!network_up()) {
 		switch_screen(wifisettings_screen);
 	}
@@ -3708,6 +3718,41 @@ static void offline_banner_cb(lv_event_t *e) {
 static void note_wifi_row_cb(lv_event_t *e) {
 	(void)e;
 	switch_screen(wifisettings_screen);
+}
+
+static void refresh_offline_banner_colors(void) {
+	if (!offline_banner) return;
+	lv_color_t accent = theme()->accent;
+	lv_color_t rim = lv_color_mix(accent, theme()->surface, theme_is_dark() ? 75 : 95);
+	lv_obj_set_style_border_color(offline_banner, rim, 0);
+	if (offline_icon) {
+		lv_obj_set_style_image_recolor(offline_icon, accent, 0);
+		lv_obj_set_style_image_recolor_opa(offline_icon, LV_OPA_COVER, 0);
+	}
+	if (offline_label) {
+		lv_obj_set_style_text_color(offline_label, theme()->text_primary, 0);
+	}
+	if (offline_action_lbl) {
+		lv_obj_set_style_text_color(offline_action_lbl, accent, 0);
+	}
+	if (offline_chevron) {
+		lv_obj_set_style_image_recolor(offline_chevron, accent, 0);
+		lv_obj_set_style_image_recolor_opa(offline_chevron, LV_OPA_COVER, 0);
+	}
+}
+
+static void hub_apply_content_bounds(bool show_banner) {
+	if (hub_content_h <= 0) return;
+	int offset = show_banner ? (OFFLINE_BANNER_H + OFFLINE_BANNER_GAP) : 0;
+	int y = hub_content_top + offset;
+	int h = hub_content_h - offset;
+	if (h < 120) h = 120;
+	lv_obj_t *views[4] = {view_shows, view_episodes, view_playlists, view_discover};
+	for (int i = 0; i < 4; i++) {
+		if (!views[i]) continue;
+		lv_obj_set_size(views[i], lv_pct(100), h);
+		lv_obj_align(views[i], LV_ALIGN_TOP_LEFT, 0, y);
+	}
 }
 
 static bool refresh_notes(void) {
@@ -3720,6 +3765,7 @@ static bool refresh_notes(void) {
 		lv_obj_set_hidden(note_label, false);
 		lv_obj_set_hidden(note_wifi_row, true);
 		lv_obj_set_hidden(offline_banner, true);
+		hub_apply_content_bounds(false);
 		lv_obj_set_hidden(view_shows, true);
 		lv_obj_set_hidden(view_episodes, true);
 		lv_obj_set_hidden(view_playlists, true);
@@ -3730,10 +3776,13 @@ static bool refresh_notes(void) {
 	lv_obj_set_hidden(note_label, true);
 	lv_obj_set_hidden(note_wifi_row, true);
 	if (offline) {
-		lv_label_set_text(offline_label, tr("podcast_offline_no_wifi"));
+		lv_label_set_text(offline_label, tr("podcast_offline_pill"));
+		refresh_offline_banner_colors();
 		lv_obj_set_hidden(offline_banner, false);
+		hub_apply_content_bounds(true);
 	} else {
 		lv_obj_set_hidden(offline_banner, true);
+		hub_apply_content_bounds(false);
 	}
 	return true;
 }
@@ -4141,6 +4190,7 @@ static void refresh_all_theme_colors(void) {
 
 	refresh_header_chrome();
 	refresh_bottom_bar();
+	refresh_offline_banner_colors();
 
 	if (shows_continue_heading) lv_obj_set_style_text_color(shows_continue_heading, head, 0);
 	if (shows_subs_heading) lv_obj_set_style_text_color(shows_subs_heading, head, 0);
@@ -4835,35 +4885,58 @@ static void build_hub_screen(gui_config_t *cfg) {
 
 	int content_top = settingsrow_content_top(cfg) - 6;
 	int content_h = (int)cfg->screen_height - content_top - BOTTOM_BAR_H;
-
-	// Offline banner floating cleanly at top of content when Wi-Fi is off
-	offline_banner = lv_btn_create(podcast_screen);
-	lv_obj_set_size(offline_banner, cfg->screen_width - 2 * cfg->padding, LV_SIZE_CONTENT);
-	lv_obj_align(offline_banner, LV_ALIGN_TOP_LEFT, cfg->padding, content_top);
-	lv_obj_add_style(offline_banner, &theme_style_card, 0);
-	lv_obj_set_style_radius(offline_banner, 12, 0);
-	lv_obj_set_style_border_width(offline_banner, 0, 0);
-	lv_obj_set_style_shadow_width(offline_banner, 0, 0);
-	lv_obj_set_style_pad_all(offline_banner, 10, 0);
-	lv_obj_set_style_pad_column(offline_banner, 10, 0);
-	lv_obj_set_flex_flow(offline_banner, LV_FLEX_FLOW_ROW);
-	lv_obj_set_flex_align(offline_banner, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-	lv_obj_add_event_cb(offline_banner, offline_banner_cb, LV_EVENT_CLICKED, NULL);
-	lv_obj_set_hidden(offline_banner, true);
-
-	lv_obj_t *wic = lv_image_create(offline_banner);
-	lv_image_set_src(wic, &icon_wifi_off);
-	lv_obj_add_style(wic, &theme_style_icon, 0);
-	offline_label = lv_label_create(offline_banner);
-	lv_label_set_long_mode(offline_label, LV_LABEL_LONG_WRAP);
-	lv_obj_set_flex_grow(offline_label, 1);
-	lv_obj_add_style(offline_label, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(offline_label, &font_ui_16, 0);
+	hub_content_top = content_top;
+	hub_content_h = content_h;
 
 	build_shows_view(cfg, content_top, content_h);
 	build_episodes_view(cfg, content_top, content_h);
 	build_playlists_view(cfg, content_top, content_h);
 	build_discover_view(cfg, content_top, content_h);
+
+	// Compact pill offline bar above the tab views (views shift down via hub_apply_content_bounds)
+	offline_banner = lv_btn_create(podcast_screen);
+	lv_obj_set_size(offline_banner, cfg->screen_width - 2 * cfg->padding, OFFLINE_BANNER_H);
+	lv_obj_align(offline_banner, LV_ALIGN_TOP_LEFT, cfg->padding, content_top);
+	lv_obj_add_style(offline_banner, &theme_style_card, 0);
+	lv_obj_add_style(offline_banner, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(offline_banner, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_border_width(offline_banner, 1, 0);
+	lv_obj_set_style_shadow_width(offline_banner, 0, 0);
+	lv_obj_set_style_pad_hor(offline_banner, 14, 0);
+	lv_obj_set_style_pad_ver(offline_banner, 0, 0);
+	lv_obj_set_style_pad_column(offline_banner, 8, 0);
+	lv_obj_set_scrollable(offline_banner, false);
+	lv_obj_set_flex_flow(offline_banner, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(offline_banner, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_add_event_cb(offline_banner, offline_banner_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_set_hidden(offline_banner, true);
+
+	offline_icon = lv_image_create(offline_banner);
+	lv_image_set_src(offline_icon, &icon_wifi_off);
+	lv_obj_set_clickable(offline_icon, false);
+	lv_obj_set_event_bubble(offline_icon, true);
+
+	offline_label = lv_label_create(offline_banner);
+	lv_label_set_text(offline_label, tr("podcast_offline_pill"));
+	lv_label_set_long_mode(offline_label, LV_LABEL_LONG_DOT);
+	lv_obj_set_flex_grow(offline_label, 1);
+	lv_obj_set_height(offline_label, lv_font_get_line_height(&font_ui_16));
+	lv_obj_set_style_text_font(offline_label, &font_ui_16, 0);
+	lv_obj_set_clickable(offline_label, false);
+	lv_obj_set_event_bubble(offline_label, true);
+
+	offline_action_lbl = lv_label_create(offline_banner);
+	lv_label_set_text(offline_action_lbl, "Wi-Fi");
+	lv_obj_set_style_text_font(offline_action_lbl, &font_ui_16, 0);
+	lv_obj_set_clickable(offline_action_lbl, false);
+	lv_obj_set_event_bubble(offline_action_lbl, true);
+
+	offline_chevron = lv_image_create(offline_banner);
+	lv_image_set_src(offline_chevron, &icon_chevron_right);
+	lv_obj_set_clickable(offline_chevron, false);
+	lv_obj_set_event_bubble(offline_chevron, true);
+
+	refresh_offline_banner_colors();
 
 	// Missing SD card notice
 	note_label = lv_label_create(podcast_screen);
