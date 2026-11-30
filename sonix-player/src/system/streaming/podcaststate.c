@@ -11,6 +11,7 @@
 
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
+#include "src/system/device/system.h"
 #include "src/system/db/sqlite3.h"
 #include "src/system/library/metadata.h"
 #include "src/system/streaming/podcastcache.h"
@@ -88,6 +89,11 @@ static sqlite3 *open_db(void) {
 		return conn;
 	}
 	close_db();
+	// The mount-point path survives card removal and can then resolve to its
+	// empty directory on internal storage. Never open a new database there.
+	if (!storage_sd_ready()) {
+		return NULL;
+	}
 	conn = connect_db();
 	if (conn) {
 		file_identity_read(db_path, &conn_identity);
@@ -189,7 +195,7 @@ static bool select_key(sqlite3 *db, const char *key, podcaststate_t *out) {
 }
 
 // Called with db_lock held.
-static void upsert(sqlite3 *db, const char *key, const podcaststate_t *s) {
+static bool upsert(sqlite3 *db, const char *key, const podcaststate_t *s) {
 	sqlite3_stmt *stmt = NULL;
 	const char *sql = "INSERT INTO PODCAST_EPISODES(key,path,title,show,image,feed_id,episode_id,position,duration,"
 					  "played,touched) VALUES(?,?,?,?,?,?,?,?,?,?,"
@@ -200,7 +206,7 @@ static void upsert(sqlite3 *db, const char *key, const podcaststate_t *s) {
 					  " played=excluded.played, touched=excluded.touched";
 	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
 		fprintf(stderr, "podcaststate: %s\n", sqlite3_errmsg(db));
-		return;
+		return false;
 	}
 	sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
 	sqlite3_bind_text(stmt, 2, s->path[0] ? relative(s->path) : "", -1, SQLITE_STATIC);
@@ -212,10 +218,12 @@ static void upsert(sqlite3 *db, const char *key, const podcaststate_t *s) {
 	sqlite3_bind_double(stmt, 8, s->position);
 	sqlite3_bind_double(stmt, 9, s->duration);
 	sqlite3_bind_int(stmt, 10, s->played ? 1 : 0);
-	if (sqlite3_step(stmt) != SQLITE_DONE) {
+	bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+	if (!ok) {
 		fprintf(stderr, "podcaststate: write failed: %s\n", sqlite3_errmsg(db));
 	}
 	sqlite3_finalize(stmt);
+	return ok;
 }
 
 // An episode of the catalogue kept in the Podcast folder stays tied to that
@@ -848,6 +856,191 @@ void podcaststate_set_played_episode(const podcast_episode_t *episode, const cha
 	pthread_mutex_unlock(&current_lock);
 	writer_drain();
 	write_now(key, &s);
+}
+
+int podcaststate_set_played_episodes(const podcast_episode_t *episodes, int count, const char *image, bool played) {
+	if (!episodes || count <= 0 || !db_path[0]) {
+		return count <= 0 ? 0 : -1;
+	}
+	if (!storage_sd_ready() || !storage_sd_writable()) {
+		return -1;
+	}
+
+	// First write any pending playback note so it cannot land after this batch
+	// and restore an episode's former state.
+	writer_drain();
+	int changed = 0;
+	bool ok = true;
+	pthread_mutex_lock(&db_lock);
+	// The storage state can change while the pending writer drains. Check again
+	// under the database lock; card detach/export closes this connection under
+	// the same lock before unmounting the card.
+	if (!db_path[0] || !storage_sd_ready() || !storage_sd_writable()) {
+		pthread_mutex_unlock(&db_lock);
+		return -1;
+	}
+	sqlite3 *db = open_db();
+	if (!db || !exec(db, "BEGIN IMMEDIATE")) {
+		pthread_mutex_unlock(&db_lock);
+		return -1;
+	}
+
+	for (int i = 0; i < count; i++) {
+		const podcast_episode_t *episode = &episodes[i];
+		if (episode->id <= 0) {
+			continue;
+		}
+		char key[64];
+		snprintf(key, sizeof(key), "e:%lld", episode->id);
+		podcaststate_t state;
+		if (!select_key(db, key, &state)) {
+			memset(&state, 0, sizeof(state));
+			snprintf(state.title, sizeof(state.title), "%s", episode->title);
+			snprintf(state.show, sizeof(state.show), "%s", episode->feed_title);
+			snprintf(state.image, sizeof(state.image), "%s", image && image[0] ? image : episode->image);
+			state.feed_id = episode->feed_id;
+			state.episode_id = episode->id;
+			state.duration = episode->duration_secs;
+		}
+		if (state.played == played && (!played || state.position == 0)) {
+			continue;
+		}
+		state.played = played;
+		if (played) {
+			state.position = 0;
+		}
+		keep_download(db, key, &state);
+		if (!upsert(db, key, &state)) {
+			ok = false;
+			break;
+		}
+		changed++;
+	}
+
+	if (ok) {
+		ok = exec(db, "COMMIT");
+	}
+	if (!ok) {
+		exec(db, "ROLLBACK");
+	}
+	pthread_mutex_unlock(&db_lock);
+	if (!ok) {
+		return -1;
+	}
+	if (changed > 0) {
+		pthread_mutex_lock(&current_lock);
+		if (current_valid) {
+			for (int i = 0; i < count; i++) {
+				if (episodes[i].id <= 0) {
+					continue;
+				}
+				char key[64];
+				snprintf(key, sizeof(key), "e:%lld", episodes[i].id);
+				if (strcmp(current_key, key) == 0) {
+					current.played = played;
+					if (played) {
+						current.position = 0;
+					}
+					current_dirty = false;
+					break;
+				}
+			}
+		}
+		pthread_mutex_unlock(&current_lock);
+		revision++;
+	}
+	return changed;
+}
+
+int podcaststate_set_played_paths(const char *const *paths, int count, bool played) {
+	if (!paths || count <= 0 || !db_path[0]) {
+		return count <= 0 ? 0 : -1;
+	}
+	if (!storage_sd_ready() || !storage_sd_writable()) {
+		return -1;
+	}
+
+	// Drain a pending playback note first so it cannot restore an earlier state
+	// after this batch has finished.
+	writer_drain();
+	int changed = 0;
+	bool ok = true;
+	pthread_mutex_lock(&db_lock);
+	if (!db_path[0] || !storage_sd_ready() || !storage_sd_writable()) {
+		pthread_mutex_unlock(&db_lock);
+		return -1;
+	}
+	sqlite3 *db = open_db();
+	if (!db || !exec(db, "BEGIN IMMEDIATE")) {
+		pthread_mutex_unlock(&db_lock);
+		return -1;
+	}
+
+	for (int i = 0; i < count; i++) {
+		const char *path = paths[i];
+		if (!path || !path[0]) {
+			continue;
+		}
+		long long episode_id = podcastcache_episode_id(path);
+		char key[600];
+		if (!key_for(path, episode_id, key, sizeof(key))) {
+			continue;
+		}
+		podcaststate_t state;
+		if (!select_key(db, key, &state)) {
+			memset(&state, 0, sizeof(state));
+			describe(path, &state);
+		}
+		snprintf(state.path, sizeof(state.path), "%s", path);
+		if (state.played == played && (!played || state.position == 0)) {
+			continue;
+		}
+		state.played = played;
+		if (played) {
+			state.position = 0;
+		}
+		keep_download(db, key, &state);
+		if (!upsert(db, key, &state)) {
+			ok = false;
+			break;
+		}
+		changed++;
+	}
+
+	if (ok) {
+		ok = exec(db, "COMMIT");
+	}
+	if (!ok) {
+		exec(db, "ROLLBACK");
+	}
+	pthread_mutex_unlock(&db_lock);
+	if (!ok) {
+		return -1;
+	}
+	if (changed > 0) {
+		pthread_mutex_lock(&current_lock);
+		if (current_valid) {
+			for (int i = 0; i < count; i++) {
+				const char *path = paths[i];
+				if (!path || !path[0]) {
+					continue;
+				}
+				char key[600];
+				if (key_for(path, podcastcache_episode_id(path), key, sizeof(key)) &&
+					strcmp(current_key, key) == 0) {
+					current.played = played;
+					if (played) {
+						current.position = 0;
+					}
+					current_dirty = false;
+					break;
+				}
+			}
+		}
+		pthread_mutex_unlock(&current_lock);
+		revision++;
+	}
+	return changed;
 }
 
 // ---------------------------------------------------------------------------
