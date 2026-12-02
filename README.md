@@ -72,14 +72,14 @@ as the device. Most work happens here.
 
 ### What you need
 
-Compiler, make, git, and four libraries.
+Compiler, make, git, and five libraries.
 
 **Fedora**
 
 ```bash
 sudo dnf install gcc gcc-c++ make git pkgconf-pkg-config \
                  SDL2-devel freetype-devel opusfile-devel \
-                 wavpack-devel alsa-lib-devel
+                 wavpack-devel libopenmpt-devel alsa-lib-devel
 ```
 
 **Debian / Ubuntu**
@@ -87,13 +87,13 @@ sudo dnf install gcc gcc-c++ make git pkgconf-pkg-config \
 ```bash
 sudo apt install build-essential git pkg-config \
                  libsdl2-dev libfreetype-dev libopusfile-dev \
-                 libwavpack-dev libasound2-dev
+                 libwavpack-dev libopenmpt-dev libasound2-dev
 ```
 
 **Arch**
 
 ```bash
-sudo pacman -S base-devel git sdl2 freetype2 opusfile wavpack alsa-lib
+sudo pacman -S base-devel git sdl2 freetype2 opusfile wavpack libopenmpt alsa-lib
 ```
 
 `opusfile` pulls in `opus` and `libogg` by itself.
@@ -203,8 +203,11 @@ The first run takes a while and does four things by itself:
 
 1. builds the Rockbox MIPS toolchain into `rockbox-toolchain/`
 2. downloads and cross-builds FreeType, static, into `freetype-target/`
-3. downloads and cross-builds libogg, libopus, opusfile and libwavpack, static,
-   into `audio-target/`
+3. downloads and cross-builds libogg, libopus, opusfile, libwavpack and
+   libopenmpt, static, into `audio-target/`. libopenmpt gets the patches in
+   `sonix-player/patches/libopenmpt/` first (a faster Amiga/Paula emulation,
+   same output); changing one rebuilds it. The host build uses the system's
+   libopenmpt, unpatched.
 4. compiles and links `sonix_player`, and builds `sonix_launch` (see below)
 
 Steps 1 to 3 happen once. Later builds go straight to step 4.

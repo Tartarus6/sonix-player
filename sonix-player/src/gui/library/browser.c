@@ -33,6 +33,7 @@
 #include "src/system/playback/playlist.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/decode/decode.h"
 
 // ---------------------------------------------------------------------------
 // A windowed list.
@@ -549,7 +550,7 @@ static bool is_playable_file(const char *name) {
 		if (has_extension(name, playable_exts[i]))
 			return true;
 	}
-	return false;
+	return decode_is_synth_name(name); // tracker modules and MIDI
 }
 
 static void browser_open_dir(const char *path);

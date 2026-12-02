@@ -24,6 +24,7 @@
 #include "src/system/audio/audio.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/decode/decode.h"
+#include "src/system/decode/moddec.h"
 #include "src/system/library/metadata.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/core/lang.h"
@@ -1483,10 +1484,22 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 		details_add_row("trackmenu_duration", buffer);
 	}
 
-	// A lossy file is described by its bitrate, not by bits and kHz: those two
-	// numbers belong to the PCM leaving the decoder and are identical for a
-	// 96 kbps AAC and a 320 kbps one. Lossless files keep the usual pair.
-	if (lossy) {
+	// A module or a MIDI file is rendered here, so bits, kHz and a bitrate
+	// would describe the synthesiser rather than the file. Its format instead,
+	// and for a module the program it was saved with.
+	bool synth = decode_is_synth_name(file);
+	if (synth) {
+		if (codec && codec[0]) {
+			details_add_row("trackmenu_format", codec);
+		}
+		if (moddec_tracker(file, buffer, sizeof(buffer))) {
+			details_add_row("trackmenu_tracker", buffer);
+		}
+	} else if (lossy) {
+		// A lossy file is described by its bitrate, not by bits and kHz:
+		// those two numbers belong to the PCM leaving the decoder and are
+		// identical for a 96 kbps AAC and a 320 kbps one. Lossless files keep
+		// the usual pair.
 		if (kbps > 0 && codec && codec[0]) {
 			snprintf(buffer, sizeof(buffer), "%d kbps %s", kbps, codec);
 		} else if (kbps > 0) {
@@ -1507,7 +1520,7 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// duration, which is how dense the file is. Lossy files already carry it in
 	// the row above, and for a streamed track the cache file may be half
 	// downloaded, making the number meaningless.
-	if (!lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && duration_secs > 0.5) {
+	if (!synth && !lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && duration_secs > 0.5) {
 		struct stat st_kbps;
 		if (stat(file, &st_kbps) == 0 && st_kbps.st_size > 0) {
 			int avg = (int)((double)st_kbps.st_size * 8.0 / duration_secs / 1000.0 + 0.5);
@@ -1567,7 +1580,7 @@ static void details_rebuild(void) {
 		double sample_rate = 0;
 		decode_format_t format = decode_detect_format(details_path);
 		double duration_secs = 0;
-		char codec[16] = "";
+		char codec[48] = "";
 		int kbps = 0;
 		bool lossy = false;
 		decoder_t *dec = format != DECODE_FORMAT_UNKNOWN ? decoder_open_info(details_path, format) : NULL;
@@ -1609,7 +1622,7 @@ static void details_rebuild(void) {
 	}
 
 	// The stream, as it is actually being played.
-	char codec[16] = "";
+	char codec[48] = "";
 	audio_get_stream_codec(codec, sizeof(codec));
 	bool lossy = audio_stream_is_lossy();
 	int kbps = audio_get_stream_bitrate_kbps();

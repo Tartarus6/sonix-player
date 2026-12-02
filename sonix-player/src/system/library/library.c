@@ -51,6 +51,8 @@
 #define FORMAT_WAVPACK 7
 #define FORMAT_ALAC 8
 #define FORMAT_APE 9
+#define FORMAT_MODULE 10
+#define FORMAT_MIDI 11
 
 static const char *const SCHEMA[] = {
 	"CREATE TABLE IF NOT EXISTS MEDIA_TABLE(id INT,path TEXT COLLATE NOCASE,name TEXT COLLATE NOCASE,"
@@ -3417,7 +3419,7 @@ static bool is_playable(const char *name) {
 			return true;
 		}
 	}
-	return false;
+	return decode_is_synth_name(name); // tracker modules and MIDI
 }
 
 // ---------------------------------------------------------------------------
@@ -3615,6 +3617,10 @@ static int format_of(const char *name) {
 	}
 	if (has_extension(name, ".ape")) {
 		return FORMAT_APE;
+	}
+	// Synthesised here, so neither lossy nor lossless: no quality badge.
+	if (decode_is_synth_name(name)) {
+		return decode_detect_format(name) == DECODE_FORMAT_MIDI ? FORMAT_MIDI : FORMAT_MODULE;
 	}
 	return FORMAT_WAV;
 }

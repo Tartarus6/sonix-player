@@ -490,6 +490,15 @@ static void extension_for(const char *content_type, const char *url, char *out, 
 		{"audio/x-dsf", "dsf"},
 		{"audio/x-dff", "dff"},
 
+		{"audio/midi", "mid"},
+		{"audio/x-midi", "mid"},
+		{"audio/mid", "mid"},
+		{"audio/x-mod", "mod"},
+		{"audio/mod", "mod"},
+		{"audio/x-xm", "xm"},
+		{"audio/x-s3m", "s3m"},
+		{"audio/x-it", "it"},
+
 		// No audio/aac entry on purpose. That type means raw ADTS AAC, not
 		// MP4: calling it .m4a sent mp4.c looking for a container that is not
 		// there and the track never started. With no entry, the URL extension

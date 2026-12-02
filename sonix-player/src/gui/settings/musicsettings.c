@@ -19,6 +19,8 @@
 #include "src/gui/settings/artistexceptions.h"
 #include "src/gui/settings/lastfmsettings.h"
 #include "src/gui/settings/listenbrainzsettings.h"
+#include "src/gui/settings/midipage.h"
+#include "src/gui/settings/openmptpage.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -1913,6 +1915,14 @@ void musicsettings_init(gui_config_t *cfg) {
 
 	build_fade_page(cfg);
 	fade_row = settingsrow_add(container, "musicsettings_crossfade_gapless", NULL, switch_screen_cb, fade_screen);
+
+	// How the formats that are synthesised here are played: tracker modules
+	// (libopenmpt) and MIDI files (TinySoundFont).
+	settingsrow_heading(container, "musicsettings_section_formats");
+	openmptpage_init(cfg);
+	settingsrow_add(container, "openmpt", NULL, switch_screen_cb, openmptpage_screen());
+	midipage_init(cfg);
+	settingsrow_add(container, "midi", NULL, switch_screen_cb, midipage_screen());
 
 	settingsrow_heading(container, "musicsettings_section_sound");
 	// First: while it is on, nothing under it acts on the sound.
