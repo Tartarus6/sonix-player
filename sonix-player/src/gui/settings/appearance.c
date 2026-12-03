@@ -7,6 +7,7 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/settings/bootlogopage.h"
+#include "src/gui/shell/quickpanel.h"
 #include "src/gui/shell/corners.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -26,6 +27,8 @@ static lv_obj_t *battery_percent_toggle;
 static lv_obj_t *statusbar_always_toggle;
 static lv_obj_t *rounded_corners_toggle;
 static lv_obj_t *text_size_pill[2]; // normal / large
+static lv_obj_t *btn_cc_classic;
+static lv_obj_t *btn_cc_pod;
 // The status bar draws the battery either way; this setting is only about the
 // number beside it, and is on by default.
 static void battery_percent_cb(lv_event_t *e) {
@@ -169,6 +172,46 @@ static lv_obj_t *make_clock_choice(lv_obj_t *parent, const char *text, int pos) 
 	return btn;
 }
 
+static void refresh_cc_style_buttons(void) {
+	bool pod = quickpanel_pod_style();
+	lv_obj_t *on = pod ? btn_cc_pod : btn_cc_classic;
+	lv_obj_t *off = pod ? btn_cc_classic : btn_cc_pod;
+
+	if (on) {
+		lv_obj_set_style_bg_color(on, theme()->accent, 0);
+		lv_obj_set_style_text_color(lv_obj_get_child(on, 0), lv_color_white(), 0);
+	}
+	if (off) {
+		lv_obj_set_style_bg_color(off, theme()->surface_pressed, 0);
+		lv_obj_set_style_text_color(lv_obj_get_child(off, 0), theme()->text_primary, 0);
+	}
+}
+
+static void cc_style_pick_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	bool pod = (lv_event_get_user_data(e) != NULL);
+	quickpanel_set_pod_style(pod);
+	refresh_cc_style_buttons();
+}
+
+static lv_obj_t *make_cc_choice(lv_obj_t *parent, const char *text, bool pod) {
+	lv_obj_t *btn = lv_btn_create(parent);
+	lv_obj_set_size(btn, LV_SIZE_CONTENT, 64);
+	lv_obj_set_style_pad_hor(btn, 28, 0);
+	lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_shadow_width(btn, 0, 0);
+	lv_obj_set_style_border_width(btn, 0, 0);
+	lv_obj_add_event_cb(btn, cc_style_pick_cb, LV_EVENT_CLICKED, pod ? (void *)1 : NULL);
+
+	lv_obj_t *label = lv_label_create(btn);
+	lv_label_set_text(label, tr(text));
+	lv_obj_set_style_text_font(label, &font_ui_24, 0);
+	lv_obj_center(label);
+
+	return btn;
+}
 static void pick_cb(lv_event_t *e) {
 	bool dark = (bool)(uintptr_t)lv_event_get_user_data(e);
 	theme_set_dark(dark);
@@ -227,6 +270,38 @@ void appearance_init(gui_config_t *cfg) {
 	btn_dark = make_choice(row, "appearance_dark", true);
 	btn_light = make_choice(row, "appearance_light", false);
 
+	// Control centre appearance: Classic or Pod control centre.
+	lv_obj_t *cc_style_card = lv_obj_create(container);
+	lv_obj_set_width(cc_style_card, lv_pct(100));
+	lv_obj_set_height(cc_style_card, LV_SIZE_CONTENT);
+	lv_obj_add_style(cc_style_card, &theme_style_card, 0);
+	lv_obj_set_style_radius(cc_style_card, 12, 0);
+	lv_obj_set_style_border_width(cc_style_card, 0, 0);
+	lv_obj_set_style_shadow_width(cc_style_card, 0, 0);
+	lv_obj_set_style_pad_all(cc_style_card, 20, 0);
+	lv_obj_set_style_pad_gap(cc_style_card, 18, 0);
+	lv_obj_set_scrollable(cc_style_card, false);
+	lv_obj_set_event_bubble(cc_style_card, true);
+	lv_obj_set_flex_flow(cc_style_card, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(cc_style_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+	lv_obj_t *cc_style_name = lv_label_create(cc_style_card);
+	lv_label_set_text(cc_style_name, tr("appearance_cc_style"));
+	lv_obj_add_style(cc_style_name, &theme_style_text, 0);
+	lv_obj_set_style_text_font(cc_style_name, &font_ui_24, 0);
+
+	lv_obj_t *cc_style_row = lv_obj_create(cc_style_card);
+	lv_obj_set_size(cc_style_row, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(cc_style_row, 0, 0);
+	lv_obj_set_style_border_width(cc_style_row, 0, 0);
+	lv_obj_set_style_pad_all(cc_style_row, 0, 0);
+	lv_obj_set_style_pad_gap(cc_style_row, 12, 0);
+	lv_obj_set_scrollable(cc_style_row, false);
+	lv_obj_set_flex_flow(cc_style_row, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(cc_style_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+
+	btn_cc_classic = make_cc_choice(cc_style_row, "appearance_cc_classic", false);
+	btn_cc_pod = make_cc_choice(cc_style_row, "appearance_cc_pod", true);
 	// A second card: where the clock sits in the status bar.
 	lv_obj_t *clock_card = lv_obj_create(container);
 	lv_obj_set_width(clock_card, lv_pct(100));
@@ -356,8 +431,10 @@ void appearance_init(gui_config_t *cfg) {
 	refresh_clock_buttons();
 	refresh_accent_buttons();
 	refresh_text_size_pills();
+	refresh_cc_style_buttons();
 	theme_register_refresh(refresh_buttons);
 	theme_register_refresh(refresh_text_size_pills);
 	theme_register_refresh(refresh_clock_buttons);
 	theme_register_refresh(refresh_accent_buttons);
+	theme_register_refresh(refresh_cc_style_buttons);
 }

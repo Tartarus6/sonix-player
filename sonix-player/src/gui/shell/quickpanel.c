@@ -12,7 +12,10 @@
 #include "src/gui/settings/musicsettings.h"
 #include "src/gui/audio/peqpage.h"
 #include "src/gui/library/audiobooks.h"
+#include "src/gui/nowplaying/cover.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/settings/ccsettings.h"
+#include "src/gui/shell/powermenu.h"
 #include "src/gui/shell/scrolltext.h"
 #include "src/gui/streaming/podcastpage.h"
 #include "src/gui/wireless/dlna.h"
@@ -239,6 +242,59 @@ static lv_obj_t *np_star_btn;
 static lv_obj_t *np_repeat_btn;
 static lv_obj_t *np_star_icon;
 static lv_timer_t *poll_timer;
+static lv_obj_t *close_hint_icon;
+
+// Pod Control Centre (Liquid Glass appearance) state and widgets.
+static bool pod_style;
+static int panel_pad_h;
+static int panel_pad_top;
+static int pod_conn_btn_sz;
+static int pod_left_btn_sz;
+static int pod_extra_btn_sz;
+static lv_obj_t *pod_root;
+static lv_obj_t *pod_bg_img;
+static lv_obj_t *pod_plus_btn;
+static lv_obj_t *pod_pwr_btn;
+static lv_obj_t *pod_conn_card;
+static lv_obj_t *pod_media_card;
+static lv_obj_t *pod_art_box;
+static lv_obj_t *pod_left_grid;
+static lv_obj_t *pod_extra_row;
+static lv_obj_t *pod_btns[QP_BTN_COUNT];
+static int8_t pod_btn_cache[QP_BTN_COUNT];
+static lv_obj_t *pod_cover_img;
+static lv_obj_t *pod_cover_note;
+static lv_obj_t *pod_title;
+static lv_obj_t *pod_artist;
+static lv_obj_t *pod_prev_btn;
+static lv_obj_t *pod_prev_icon;
+static lv_obj_t *pod_play_btn;
+static lv_obj_t *pod_play_icon;
+static lv_obj_t *pod_next_btn;
+static lv_obj_t *pod_next_icon;
+static lv_obj_t *pod_bright_slider;
+static lv_obj_t *pod_bright_icon;
+static lv_obj_t *pod_vol_slider;
+static lv_obj_t *pod_vol_icon;
+static bool pod_vol_dragging;
+static cover_image_t pod_cover_buf;
+static uint64_t pod_cover_id;
+static const void *pod_shown_cover;
+static const lv_image_dsc_t *pod_shown_backdrop;
+static char pod_last_title[512];
+static char pod_last_artist[256];
+static int pod_last_tr_key = -1;
+static long pod_last_bright = -1;
+static long pod_last_bright_max = -1;
+static int pod_last_vol = -1;
+
+static void pod_apply_style(void);
+static void pod_apply_order(void);
+static void pod_refresh_theme(void);
+static void pod_refresh_controls(void);
+static void pod_refresh_media(void);
+static void pod_refresh_sliders(void);
+static void pod_drop_cover(void);
 
 bool quickpanel_is_open(void) { return panel_open; }
 
@@ -431,12 +487,21 @@ static void refresh_now_playing_card(void) {
 	lv_obj_set_style_image_recolor_opa(np_star_icon, LV_OPA_COVER, 0);
 
 	refresh_repeat_icon();
+	if (pod_style && pod_root) {
+		pod_refresh_media();
+	}
 }
 
 static void refresh_audio_buttons(void);
 
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
+	if (pod_style && pod_root) {
+		pod_refresh_media();
+		pod_refresh_controls();
+		pod_refresh_sliders();
+		return;
+	}
 	refresh_now_playing_card();
 	// The circles can be turned off by something other than a tap while the
 	// panel is open -- line out ends when its jack is pulled or when Bluetooth
@@ -493,6 +558,8 @@ static void hide_when_parked_cb(lv_anim_t *a) {
 	(void)a;
 	if (!panel_open) {
 		lv_obj_set_hidden(veil, true);
+		pod_drop_cover();
+		quickpanel_release_backdrop();
 		restore_topbar();
 	}
 }
@@ -503,6 +570,8 @@ static void panel_slide_to(int y, bool animate) {
 		lv_obj_set_y(panel, y);
 		if (!panel_open) {
 			lv_obj_set_hidden(veil, true);
+			pod_drop_cover();
+			quickpanel_release_backdrop();
 			restore_topbar();
 		}
 		return;
@@ -618,13 +687,20 @@ static void panel_prepare(void) {
 	// one) it was created with.
 	theme_apply_slider_knob(brightness_slider);
 
-	refresh_now_playing_card();
-	refresh_audio_buttons();
+	pod_apply_style();
+	if (pod_style && pod_root) {
+		pod_refresh_media();
+		pod_refresh_controls();
+		pod_refresh_sliders();
+	} else {
+		refresh_now_playing_card();
+		refresh_audio_buttons();
 
-	// The sheet always comes in folded, as Android's does.
-	expand_to(0, false);
-	if (expand_pill) {
-		lv_obj_set_style_bg_color(expand_pill, theme()->text_primary, 0);
+		// The sheet always comes in folded, as Android's does.
+		expand_to(0, false);
+		if (expand_pill) {
+			lv_obj_set_style_bg_color(expand_pill, theme()->text_primary, 0);
+		}
 	}
 
 	lv_obj_set_hidden(veil, false);
@@ -782,8 +858,8 @@ static void panel_drag_cb(lv_event_t *e) {
 	if (code == LV_EVENT_PRESSING) {
 		if (engaged == DRAG_NONE) {
 			if (dy <= -8) {
-				engaged = expand_h > 0 ? DRAG_CARD : DRAG_SHEET;
-			} else if (dy >= 8 && expand_full > 0 && expand_h < expand_full) {
+				engaged = (!pod_style && expand_h > 0) ? DRAG_CARD : DRAG_SHEET;
+			} else if (!pod_style && dy >= 8 && expand_full > 0 && expand_h < expand_full) {
 				engaged = DRAG_CARD;
 			} else {
 				return; // not a drag yet, or a drag down with nothing to uncover
@@ -1228,6 +1304,7 @@ static void order_apply(void) {
 		lv_obj_set_hidden(expand_handle, expand_full == 0);
 	}
 	expand_to(0, false);
+	pod_apply_order();
 }
 
 int quickpanel_hidden_count(void) {
@@ -1507,6 +1584,9 @@ static void refresh_audio_buttons(void) {
 		}
 	}
 	circle_button_set_on(gapless_btn, gapless);
+	if (pod_style && pod_root) {
+		pod_refresh_controls();
+	}
 }
 
 // After a button has switched something: the circles repaint, and the page
@@ -1955,6 +2035,1024 @@ static void np_card_clicked_cb(lv_event_t *e) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Pod Control Centre (Liquid Glass appearance)
+//
+// Shows only the quick controls currently configured in Control Centre
+// (slots[]), arranged in a frosted Liquid Glass layout: a 2x2 connectivity
+// card and media card on top, a 2x2 toggle grid beside tall vertical
+// brightness and volume pill sliders in the middle, and an optional bottom
+// row when more than eight controls are enabled.
+// ---------------------------------------------------------------------------
+
+static void open_page_click(lv_obj_t *screen) {
+	if (press_dragged) {
+		return;
+	}
+	quickpanel_close();
+	if (!screen) {
+		return;
+	}
+	bool from_player = player_sheet_is_open();
+	if (from_player) {
+		player_sheet_close(false);
+	}
+	if (screen == lv_screen_active()) {
+		return;
+	}
+	switch_screen(screen);
+	if (from_player) {
+		switcher_set_player_return(screen);
+	}
+}
+
+static void pod_ccsettings_cb(lv_event_t *e) {
+	(void)e;
+	open_page_click(ccsettings_screen);
+}
+
+static void pod_power_cb(lv_event_t *e) {
+	(void)e;
+	if (press_dragged) {
+		return;
+	}
+	quickpanel_close();
+	powermenu_show();
+}
+
+static void pod_media_card_clicked_cb(lv_event_t *e) {
+	if (press_dragged) {
+		return;
+	}
+	if (lv_event_get_target(e) != lv_event_get_current_target(e)) {
+		return;
+	}
+	device_state_t state;
+	device_state_get(&state);
+	if (!state.live && !state.current_file[0]) {
+		return;
+	}
+	quickpanel_close();
+	if (!player_sheet_is_open()) {
+		player_refresh_now_playing();
+		switch_screen(player_screen);
+	}
+}
+
+static void pod_bright_changed_cb(lv_event_t *e) {
+	(void)e;
+	static int last_filled = -1;
+	int32_t v = lv_slider_get_value(pod_bright_slider);
+	pod_last_bright = v;
+	power_set_brightness(v);
+	int32_t min_v = lv_slider_get_min_value(pod_bright_slider);
+	int32_t max_v = lv_slider_get_max_value(pod_bright_slider);
+	int filled = (max_v > min_v) && ((v - min_v) * 100 / (max_v - min_v) >= 22) ? 1 : 0;
+	if (pod_bright_icon && filled != last_filled) {
+		last_filled = filled;
+		lv_obj_set_style_image_recolor(pod_bright_icon, filled ? lv_color_white() : theme()->text_primary, 0);
+	}
+}
+
+static void pod_bright_released_cb(lv_event_t *e) {
+	(void)e;
+	config_set_int("screen", "brightness", (int)lv_slider_get_value(pod_bright_slider));
+	config_save();
+}
+
+static void pod_vol_slider_cb(lv_event_t *e) {
+	static int last_vstate = -1;
+	lv_event_code_t code = lv_event_get_code(e);
+	if (code == LV_EVENT_PRESSED) {
+		pod_vol_dragging = true;
+		last_vstate = -1;
+	} else if (code == LV_EVENT_VALUE_CHANGED) {
+		int target = (int)lv_slider_get_value(pod_vol_slider);
+		pod_last_vol = target;
+		int cur = device_state_get_volume_percent();
+		if (target != cur) {
+			device_state_change_volume_percent(target - cur);
+			topbar_refresh_volume(device_state_get_volume_percent());
+		}
+		int vstate = (target >= 22 ? 2 : 0) | (target <= 0 ? 1 : 0);
+		if (vstate != last_vstate) {
+			last_vstate = vstate;
+			bool filled = target >= 22;
+			if (pod_vol_icon) {
+				lv_image_set_src(pod_vol_icon, target <= 0 ? &icon_volume_mute : &icon_volume_high);
+				lv_obj_set_style_image_recolor(pod_vol_icon, filled ? lv_color_white() : theme()->text_primary, 0);
+			}
+		}
+	} else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+		pod_vol_dragging = false;
+	}
+}
+
+static void pod_scale_icon(lv_obj_t *img, const lv_image_dsc_t *src, int max_px) {
+	if (!img || !src || max_px <= 0) {
+		return;
+	}
+	int dim = (int)(src->header.w > src->header.h ? src->header.w : src->header.h);
+	if (dim > max_px) {
+		lv_image_set_scale(img, (uint32_t)(256 * max_px / dim));
+	} else {
+		lv_image_set_scale(img, 256);
+	}
+}
+
+static bool pod_bg_visible(void) { return pod_bg_img && !lv_obj_is_hidden(pod_bg_img); }
+
+static void pod_paint_surface(lv_obj_t *obj, bool inner_circle) {
+	if (!obj) {
+		return;
+	}
+	const theme_palette_t *p = theme();
+	bool over_art = p->dark && pod_bg_visible();
+	if (over_art) {
+		lv_obj_set_style_bg_color(obj, lv_color_white(), 0);
+		lv_obj_set_style_bg_opa(obj, LV_OPA_20, 0);
+		lv_obj_set_style_border_color(obj, lv_color_white(), 0);
+		lv_obj_set_style_border_opa(obj, LV_OPA_40, 0);
+	} else {
+		lv_obj_set_style_bg_color(obj, inner_circle ? p->surface_pressed : p->surface, 0);
+		lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+		lv_obj_set_style_border_color(obj, p->text_secondary, 0);
+		lv_obj_set_style_border_opa(obj, p->dark ? LV_OPA_30 : LV_OPA_20, 0);
+	}
+}
+
+static void pod_style_glass_box(lv_obj_t *obj, int radius) {
+	lv_obj_set_style_radius(obj, radius, 0);
+	lv_obj_set_style_border_width(obj, 2, 0);
+	lv_obj_set_style_shadow_width(obj, 0, 0);
+	pod_paint_surface(obj, false);
+}
+
+static lv_obj_t *pod_make_glass_circle(lv_obj_t *parent, int size, const lv_image_dsc_t *icon_src) {
+	lv_obj_t *btn = lv_btn_create(parent);
+	lv_obj_remove_style_all(btn);
+	lv_obj_set_size(btn, size, size);
+	pod_style_glass_box(btn, LV_RADIUS_CIRCLE);
+	lv_obj_set_style_opa(btn, LV_OPA_70, LV_STATE_PRESSED);
+	lv_obj_set_event_bubble(btn, true);
+
+	lv_obj_t *img = lv_image_create(btn);
+	if (icon_src) {
+		lv_image_set_src(img, icon_src);
+		pod_scale_icon(img, icon_src, size * 48 / 100);
+	}
+	lv_obj_set_style_image_recolor(img, theme()->text_primary, 0);
+	lv_obj_set_style_image_recolor_opa(img, LV_OPA_COVER, 0);
+	lv_obj_center(img);
+	return btn;
+}
+
+static void pod_circle_paint(lv_obj_t *btn, bool on, bool disabled) {
+	if (!btn) {
+		return;
+	}
+	const theme_palette_t *p = theme();
+	lv_obj_t *img = lv_obj_get_child(btn, 0);
+	lv_obj_set_state(btn, LV_STATE_DISABLED, disabled);
+	lv_obj_set_style_opa(btn, disabled ? LV_OPA_40 : LV_OPA_COVER, 0);
+	if (on && !disabled) {
+		lv_obj_set_style_bg_color(btn, p->accent, 0);
+		lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+		lv_obj_set_style_border_color(btn, p->accent, 0);
+		lv_obj_set_style_border_opa(btn, LV_OPA_COVER, 0);
+		if (img) {
+			lv_obj_set_style_image_recolor(img, lv_color_white(), 0);
+		}
+	} else {
+		bool inside_conn = (lv_obj_get_parent(btn) == pod_conn_card);
+		pod_paint_surface(btn, inside_conn);
+		if (img) {
+			lv_obj_set_style_image_recolor(img, (p->dark && pod_bg_visible()) ? lv_color_white() : p->text_primary, 0);
+		}
+	}
+}
+
+static lv_obj_t *pod_make_vertical_slider(lv_obj_t *parent, int w, int h, int min_v, int max_v) {
+	lv_obj_t *sl = lv_slider_create(parent);
+	lv_obj_set_size(sl, w, h);
+	lv_slider_set_range(sl, min_v, max_v);
+	lv_obj_set_event_bubble(sl, false);
+	lv_obj_set_style_clip_corner(sl, true, 0);
+
+	lv_obj_set_style_radius(sl, 28, LV_PART_MAIN);
+	lv_obj_set_style_border_width(sl, 2, LV_PART_MAIN);
+	lv_obj_set_style_shadow_width(sl, 0, LV_PART_MAIN);
+	pod_paint_surface(sl, false);
+
+	lv_obj_set_style_radius(sl, 0, LV_PART_INDICATOR);
+	lv_obj_set_style_bg_color(sl, theme()->accent, LV_PART_INDICATOR);
+	lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_INDICATOR);
+
+	lv_obj_set_style_bg_opa(sl, LV_OPA_TRANSP, LV_PART_KNOB);
+	lv_obj_set_style_border_width(sl, 0, LV_PART_KNOB);
+	lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
+	lv_obj_set_style_pad_all(sl, 0, LV_PART_KNOB);
+	return sl;
+}
+
+static void pod_drop_cover(void) {
+	if (pod_cover_img) {
+		lv_image_set_src(pod_cover_img, NULL);
+		lv_obj_set_hidden(pod_cover_img, true);
+	}
+	if (pod_cover_note) {
+		lv_obj_set_hidden(pod_cover_note, false);
+	}
+	cover_free(&pod_cover_buf);
+	pod_cover_id = 0;
+	pod_shown_cover = NULL;
+}
+
+static bool pod_is_connectivity(quickpanel_button_t b) {
+	return b == QP_BTN_WIFI || b == QP_BTN_BLUETOOTH || b == QP_BTN_AIRPLAY || b == QP_BTN_SONIXLINK ||
+		   b == QP_BTN_DLNA || b == QP_BTN_WIFI_TRANSFER;
+}
+
+static const lv_image_dsc_t *pod_live_icon(quickpanel_button_t b) {
+	if (b == QP_BTN_GAIN) {
+		return musicsettings_high_gain() ? &icon_high_gain : &icon_low_gain;
+	}
+	if (b == QP_BTN_GAPLESS) {
+		return musicsettings_gapless_enabled() ? &icon_gapless_on_quick : &icon_gapless_off_quick;
+	}
+	return quickpanel_button_icon(b);
+}
+
+static void pod_place_btn(quickpanel_button_t b, lv_obj_t *parent, int size, int index, bool shadow) {
+	(void)shadow;
+	lv_obj_t *btn = pod_btns[b];
+	if (!btn || !parent) {
+		return;
+	}
+	if (lv_obj_get_parent(btn) != parent) {
+		lv_obj_set_parent(btn, parent);
+	}
+	lv_obj_set_size(btn, size, size);
+	lv_obj_t *img = lv_obj_get_child(btn, 0);
+	if (img) {
+		const lv_image_dsc_t *src = pod_live_icon(b);
+		if (src) {
+			lv_image_set_src(img, src);
+			pod_scale_icon(img, src, size * 48 / 100);
+		}
+	}
+	lv_obj_set_hidden(btn, false);
+	lv_obj_move_to_index(btn, index);
+	pod_btn_cache[b] = -1;
+}
+
+// Distributes only the controls enabled in slots[] across the Pod containers:
+// up to 4 connectivity buttons in the top-left 2x2 glass card, the next 4 in
+// the middle-left 2x2 circle grid beside the vertical sliders, and any extra
+// controls (past 8) in the bottom row. Hidden controls are never shown.
+static void pod_apply_order(void) {
+	if (!pod_root || !pod_conn_card || !pod_left_grid || !pod_extra_row) {
+		return;
+	}
+
+	uint8_t active_list[QP_SLOT_COUNT];
+	int active_n = 0;
+	for (int i = 0; i < QP_SLOT_COUNT; i++) {
+		if (slots[i] < QP_BTN_COUNT) {
+			active_list[active_n++] = slots[i];
+		}
+	}
+
+	bool placed[QP_BTN_COUNT] = {false};
+	uint8_t conn_list[4];
+	int conn_n = 0;
+	for (int i = 0; i < active_n && conn_n < 4; i++) {
+		quickpanel_button_t b = (quickpanel_button_t)active_list[i];
+		if (pod_is_connectivity(b)) {
+			conn_list[conn_n++] = (uint8_t)b;
+			placed[b] = true;
+		}
+	}
+	// If no connectivity buttons are enabled, fill the top-left card with the
+	// first enabled controls so the card is never empty.
+	if (conn_n == 0) {
+		for (int i = 0; i < active_n && conn_n < 4; i++) {
+			quickpanel_button_t b = (quickpanel_button_t)active_list[i];
+			conn_list[conn_n++] = (uint8_t)b;
+			placed[b] = true;
+		}
+	}
+
+	for (int i = 0; i < conn_n; i++) {
+		pod_place_btn((quickpanel_button_t)conn_list[i], pod_conn_card, pod_conn_btn_sz, i, false);
+	}
+
+	int left_n = 0;
+	int extra_n = 0;
+	for (int i = 0; i < active_n; i++) {
+		quickpanel_button_t b = (quickpanel_button_t)active_list[i];
+		if (placed[b]) {
+			continue;
+		}
+		placed[b] = true;
+		if (left_n < 4) {
+			pod_place_btn(b, pod_left_grid, pod_left_btn_sz, left_n, true);
+			left_n++;
+		} else {
+			pod_place_btn(b, pod_extra_row, pod_extra_btn_sz, extra_n, true);
+			extra_n++;
+		}
+	}
+
+	for (int b = 0; b < QP_BTN_COUNT; b++) {
+		if (!placed[b] && pod_btns[b]) {
+			lv_obj_set_hidden(pod_btns[b], true);
+		}
+	}
+	lv_obj_set_hidden(pod_extra_row, extra_n == 0);
+}
+
+static void pod_refresh_controls(void) {
+	if (!pod_root) {
+		return;
+	}
+	bool pure = audio_get_bit_perfect();
+
+	for (int i = 0; i < QP_BTN_COUNT; i++) {
+		quickpanel_button_t b = (quickpanel_button_t)i;
+		lv_obj_t *btn = pod_btns[b];
+		if (!btn) {
+			continue;
+		}
+		bool on = false;
+		bool disabled = false;
+
+		switch (b) {
+		case QP_BTN_WIFI:
+			on = wifi_get_enabled();
+			break;
+		case QP_BTN_BLUETOOTH:
+			on = bluetooth_get_enabled();
+			break;
+		case QP_BTN_AIRPLAY:
+			on = airplay_get_enabled();
+			break;
+		case QP_BTN_SONIXLINK:
+			on = sonixlink_get_enabled();
+			break;
+		case QP_BTN_DLNA:
+			on = dlna_get_enabled();
+			break;
+		case QP_BTN_WIFI_TRANSFER:
+			on = wifitransfer_get_enabled();
+			break;
+		case QP_BTN_EQ:
+			on = eq_get_enabled();
+			disabled = pure;
+			break;
+		case QP_BTN_MSEB:
+			on = mseb_get_enabled();
+			disabled = pure;
+			break;
+		case QP_BTN_PEQ:
+			on = peq_get_enabled();
+			disabled = pure;
+			break;
+		case QP_BTN_FADE:
+			on = musicsettings_fade_enabled();
+			disabled = pure;
+			break;
+		case QP_BTN_GAIN:
+			on = musicsettings_high_gain();
+			break;
+		case QP_BTN_LINEOUT:
+			on = lineout_is_active();
+			break;
+		case QP_BTN_GAPLESS:
+			on = musicsettings_gapless_enabled();
+			break;
+		case QP_BTN_SLEEP_MUSIC:
+			on = sleep_timer_armed(SLEEPTIMER_MUSIC);
+			break;
+		case QP_BTN_SLEEP_AUDIOBOOK:
+			on = sleep_timer_armed(SLEEPTIMER_AUDIOBOOK);
+			break;
+		case QP_BTN_SLEEP_PODCAST:
+			on = sleep_timer_armed(SLEEPTIMER_PODCAST);
+			break;
+		default:
+			break;
+		}
+		int8_t key = (int8_t)((on ? 1 : 0) | (disabled ? 2 : 0));
+		if (key == pod_btn_cache[b]) {
+			continue;
+		}
+		pod_btn_cache[b] = key;
+		if (b == QP_BTN_GAIN || b == QP_BTN_GAPLESS) {
+			lv_obj_t *img = lv_obj_get_child(btn, 0);
+			const lv_image_dsc_t *src = pod_live_icon(b);
+			if (img && src) {
+				lv_image_set_src(img, src);
+				pod_scale_icon(img, src, (int)lv_obj_get_width(btn) * 48 / 100);
+			}
+		}
+		pod_circle_paint(btn, on, disabled);
+	}
+}
+
+static void pod_paint_chrome(void) {
+	if (!pod_root) {
+		return;
+	}
+	const theme_palette_t *p = theme();
+	bool over_art = p->dark && pod_bg_visible();
+	lv_color_t ink = over_art ? lv_color_white() : p->text_primary;
+	lv_color_t dim = over_art ? lv_color_make(210, 215, 225) : p->text_secondary;
+
+	pod_paint_surface(pod_plus_btn, false);
+	if (pod_plus_btn && lv_obj_get_child(pod_plus_btn, 0)) {
+		lv_obj_set_style_image_recolor(lv_obj_get_child(pod_plus_btn, 0), ink, 0);
+	}
+	pod_paint_surface(pod_pwr_btn, false);
+	if (pod_pwr_btn && lv_obj_get_child(pod_pwr_btn, 0)) {
+		lv_obj_set_style_image_recolor(lv_obj_get_child(pod_pwr_btn, 0), ink, 0);
+	}
+
+	pod_paint_surface(pod_conn_card, false);
+	pod_paint_surface(pod_media_card, false);
+	if (pod_art_box) {
+		lv_obj_set_style_bg_color(pod_art_box, p->cover_bg, 0);
+		lv_obj_set_style_bg_opa(pod_art_box, LV_OPA_COVER, 0);
+	}
+	if (pod_cover_note) {
+		lv_obj_set_style_image_recolor(pod_cover_note, p->text_secondary, 0);
+	}
+	if (pod_title) {
+		lv_obj_set_style_text_color(pod_title, ink, 0);
+	}
+	if (pod_artist) {
+		lv_obj_set_style_text_color(pod_artist, dim, 0);
+		lv_obj_set_style_text_opa(pod_artist, LV_OPA_COVER, 0);
+	}
+	if (pod_prev_icon) {
+		lv_obj_set_style_image_recolor(pod_prev_icon, ink, 0);
+	}
+	if (pod_play_icon) {
+		lv_obj_set_style_image_recolor(pod_play_icon, ink, 0);
+	}
+	if (pod_next_icon) {
+		lv_obj_set_style_image_recolor(pod_next_icon, ink, 0);
+	}
+
+	if (pod_bright_slider) {
+		pod_paint_surface(pod_bright_slider, false);
+		lv_obj_set_style_bg_color(pod_bright_slider, p->accent, LV_PART_INDICATOR);
+	}
+	if (pod_vol_slider) {
+		pod_paint_surface(pod_vol_slider, false);
+		lv_obj_set_style_bg_color(pod_vol_slider, p->accent, LV_PART_INDICATOR);
+	}
+	if (close_hint_icon && pod_style) {
+		lv_obj_set_style_image_recolor(close_hint_icon, ink, 0);
+		lv_obj_set_style_image_opa(close_hint_icon, LV_OPA_60, 0);
+	}
+}
+
+static void pod_refresh_theme(void) {
+	if (!pod_root) {
+		return;
+	}
+	pod_shown_backdrop = (const lv_image_dsc_t *)-1;
+	pod_last_bright = -1;
+	pod_last_vol = -1;
+	for (int i = 0; i < QP_BTN_COUNT; i++) {
+		pod_btn_cache[i] = -1;
+	}
+	if (pod_style) {
+		lv_obj_set_style_bg_color(panel, theme()->screen_bg, 0);
+		pod_paint_chrome();
+		pod_refresh_media();
+		pod_refresh_controls();
+		pod_refresh_sliders();
+	}
+}
+
+static void pod_refresh_media(void) {
+	if (!pod_root) {
+		return;
+	}
+	const theme_palette_t *p = theme();
+	const lv_image_dsc_t *bd = p->dark ? player_backdrop_image() : NULL;
+	if (bd != pod_shown_backdrop) {
+		bool was_vis = pod_bg_visible();
+		pod_shown_backdrop = bd;
+		// Only blit the dark blurred artwork in dark theme when it is already
+		// full-screen sized (1:1 memcpy, no software upscaling). Otherwise use
+		// the active theme's screen_bg so light and tinted themes look crisp.
+		if (bd && pod_bg_img && (int)bd->header.h >= panel_h - 80) {
+			lv_image_set_src(pod_bg_img, bd);
+			lv_obj_set_hidden(pod_bg_img, false);
+		} else if (pod_bg_img) {
+			lv_image_set_src(pod_bg_img, NULL);
+			lv_obj_set_hidden(pod_bg_img, true);
+			lv_obj_set_style_bg_color(panel, p->screen_bg, 0);
+		}
+		if (pod_bg_visible() != was_vis) {
+			pod_paint_chrome();
+			for (int i = 0; i < QP_BTN_COUNT; i++) {
+				pod_btn_cache[i] = -1;
+			}
+		}
+	}
+
+	// Only copy/scale the cover thumbnail when the player's cover changes.
+	const void *pc = player_cover_image();
+	if (pc != pod_shown_cover || (pc && !pod_cover_buf.pixels)) {
+		if (pc) {
+			cover_image_t fresh = {0};
+			uint64_t fid = 0;
+			if (player_cover_copy(52, &fresh, &fid)) {
+				pod_shown_cover = pc;
+				if (fid != pod_cover_id || !pod_cover_buf.pixels) {
+					cover_free(&pod_cover_buf);
+					pod_cover_buf = fresh;
+					pod_cover_buf.dsc.data = pod_cover_buf.pixels;
+					pod_cover_id = fid;
+					lv_image_set_src(pod_cover_img, &pod_cover_buf.dsc);
+					lv_obj_set_hidden(pod_cover_img, false);
+					lv_obj_set_hidden(pod_cover_note, true);
+				} else {
+					cover_free(&fresh);
+				}
+			}
+		} else {
+			pod_shown_cover = NULL;
+			if (pod_cover_buf.pixels) {
+				pod_drop_cover();
+			}
+		}
+	}
+
+	device_state_t state;
+	device_state_get(&state);
+	const char *new_title = "";
+	const char *new_artist = "";
+	if (state.live) {
+		new_title = state.metadata.title[0] ? state.metadata.title : tr("radio_title");
+		new_artist = state.metadata.artist;
+	} else if (state.current_file[0]) {
+		const char *slash = strrchr(state.current_file, '/');
+		new_title = state.metadata.title[0] ? state.metadata.title : (slash ? slash + 1 : state.current_file);
+		new_artist = metadata_shown_artist(&state.metadata);
+	} else {
+		new_title = tr("quickpanel_no_track");
+	}
+	if (strcmp(new_title, pod_last_title) != 0) {
+		snprintf(pod_last_title, sizeof(pod_last_title), "%s", new_title);
+		scrolltext_set(pod_title, pod_last_title);
+	}
+	if (strcmp(new_artist, pod_last_artist) != 0) {
+		snprintf(pod_last_artist, sizeof(pod_last_artist), "%s", new_artist);
+		scrolltext_set(pod_artist, pod_last_artist);
+	}
+
+	bool connecting = state.live && radio_is_connecting();
+	bool station_steps = state.live && radio_can_step();
+	bool book = !state.live && audiobook_is_playing();
+	bool podcast = !state.live && !book && podcastcache_is_episode(state.current_file);
+	bool skips = book || podcast;
+	int skip_back = book ? audiobook_skip_back() : podcast ? podcast_skip_back() : 0;
+	int skip_fwd = book ? audiobook_skip_forward() : podcast ? podcast_skip_forward() : 0;
+	int tr_key = ((int)state.status << 10) | (skip_back << 6) | (skip_fwd << 4) | (skips ? 8 : 0) |
+				 (state.live ? 1 : 0) | (connecting ? 2 : 0) | (station_steps ? 4 : 0);
+	if (tr_key != pod_last_tr_key) {
+		pod_last_tr_key = tr_key;
+		const lv_image_dsc_t *play_glyph = (state.status == AUDIO_STATUS_PLAYING)
+											   ? (state.live ? &icon_stop : &icon_pause_large)
+											   : &icon_play_large;
+		lv_image_set_src(pod_play_icon, play_glyph);
+
+		const lv_image_dsc_t *p_ico = !skips                          ? &icon_skip_back_large
+									  : skip_back == AUDIOBOOK_SKIP_HUGE ? &icon_prev_60
+									  : skip_back == AUDIOBOOK_SKIP_LONG ? &icon_prev_30
+																		 : &icon_prev_10;
+		const lv_image_dsc_t *n_ico = !skips                             ? &icon_skip_forward_large
+									  : skip_fwd == AUDIOBOOK_SKIP_HUGE ? &icon_next_60
+									  : skip_fwd == AUDIOBOOK_SKIP_LONG ? &icon_next_30
+																		: &icon_next_10;
+		lv_image_set_src(pod_prev_icon, p_ico);
+		lv_image_set_src(pod_next_icon, n_ico);
+
+		lv_obj_set_hidden(pod_prev_btn, state.live && !station_steps);
+		lv_obj_set_hidden(pod_next_btn, state.live && !station_steps);
+		lv_obj_t *const tr_btns[] = {pod_prev_btn, pod_play_btn, pod_next_btn};
+		for (size_t i = 0; i < sizeof(tr_btns) / sizeof(tr_btns[0]); i++) {
+			if (connecting) {
+				lv_obj_add_state(tr_btns[i], LV_STATE_DISABLED);
+			} else {
+				lv_obj_remove_state(tr_btns[i], LV_STATE_DISABLED);
+			}
+		}
+	}
+}
+
+static void pod_refresh_sliders(void) {
+	if (!pod_root) {
+		return;
+	}
+	long max_b = power_get_max_brightness();
+	if (max_b <= 0) {
+		max_b = 100;
+	}
+	long cur_b = power_get_brightness();
+	if (cur_b < BRIGHTNESS_FLOOR) {
+		cur_b = max_b;
+	}
+	if (max_b != pod_last_bright_max || cur_b != pod_last_bright) {
+		pod_last_bright_max = max_b;
+		pod_last_bright = cur_b;
+		lv_slider_set_range(pod_bright_slider, BRIGHTNESS_FLOOR, (int32_t)max_b);
+		lv_slider_set_value(pod_bright_slider, (int32_t)cur_b, LV_ANIM_OFF);
+		bool b_filled =
+			(max_b > BRIGHTNESS_FLOOR) && ((cur_b - BRIGHTNESS_FLOOR) * 100 / (max_b - BRIGHTNESS_FLOOR) >= 22);
+		lv_color_t off_ink = (theme()->dark && pod_bg_visible()) ? lv_color_white() : theme()->text_primary;
+		lv_obj_set_style_image_recolor(pod_bright_icon, b_filled ? lv_color_white() : off_ink, 0);
+	}
+
+	if (!pod_vol_dragging) {
+		int vol = device_state_get_volume_percent();
+		if (vol < 0) {
+			vol = 0;
+		}
+		if (vol > 100) {
+			vol = 100;
+		}
+		if (vol != pod_last_vol) {
+			pod_last_vol = vol;
+			lv_slider_set_value(pod_vol_slider, vol, LV_ANIM_OFF);
+			bool v_filled = vol >= 22;
+			lv_color_t off_ink = (theme()->dark && pod_bg_visible()) ? lv_color_white() : theme()->text_primary;
+			lv_image_set_src(pod_vol_icon, vol <= 0 ? &icon_volume_mute : &icon_volume_high);
+			lv_obj_set_style_image_recolor(pod_vol_icon, v_filled ? lv_color_white() : off_ink, 0);
+		}
+	}
+}
+
+static void pod_apply_style(void) {
+	if (!panel || !pod_root) {
+		return;
+	}
+	lv_obj_set_hidden(controls_card, pod_style);
+	lv_obj_set_hidden(np_card, pod_style);
+	lv_obj_set_hidden(pod_root, !pod_style);
+	if (pod_style) {
+		lv_obj_set_style_pad_all(panel, 0, 0);
+		// Opaque themed background so sliding the Control Centre never redraws
+		// and alpha-blends the full underlying screen on every animation frame.
+		lv_obj_set_style_bg_color(panel, theme()->screen_bg, 0);
+		lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+		pod_apply_order();
+		pod_paint_chrome();
+	} else {
+		lv_obj_set_style_pad_hor(panel, panel_pad_h, 0);
+		lv_obj_set_style_pad_top(panel, panel_pad_top, 0);
+		lv_obj_set_style_pad_bottom(panel, PANEL_PAD_BOTTOM, 0);
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_COLOR, 0);
+		lv_obj_remove_local_style_prop(panel, LV_STYLE_BG_OPA, 0);
+		if (close_hint_icon) {
+			lv_obj_remove_local_style_prop(close_hint_icon, LV_STYLE_IMAGE_RECOLOR, 0);
+			lv_obj_set_style_image_opa(close_hint_icon, LV_OPA_60, 0);
+		}
+	}
+}
+
+static void pod_create_all_buttons(lv_obj_t *home, int size) {
+	for (int i = 0; i < QP_BTN_COUNT; i++) {
+		quickpanel_button_t b = (quickpanel_button_t)i;
+		pod_btns[b] = pod_make_glass_circle(home, size, pod_live_icon(b));
+		lv_obj_set_hidden(pod_btns[b], true);
+	}
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_WIFI], wifi_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_WIFI], open_page_cb, LV_EVENT_LONG_PRESSED, wifisettings_screen);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_BLUETOOTH], bt_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_BLUETOOTH], open_page_cb, LV_EVENT_LONG_PRESSED, btsettings_screen);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_AIRPLAY], airplay_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_AIRPLAY], open_page_cb, LV_EVENT_LONG_PRESSED, airplay_screen);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_MSEB], mseb_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_MSEB], open_page_cb, LV_EVENT_LONG_PRESSED, musicsettings_mseb_screen());
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_EQ], eq_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_EQ], open_page_cb, LV_EVENT_LONG_PRESSED, musicsettings_eq_screen());
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_FADE], fade_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_FADE], open_page_cb, LV_EVENT_LONG_PRESSED, musicsettings_fade_screen());
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_GAIN], gain_clicked_cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_LINEOUT], lineout_clicked_cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SONIXLINK], sonixlink_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SONIXLINK], open_page_cb, LV_EVENT_LONG_PRESSED, sonixlink_screen);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_PEQ], peq_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_PEQ], open_page_cb, LV_EVENT_LONG_PRESSED, peqpage_screen());
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_DLNA], dlna_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_DLNA], open_page_cb, LV_EVENT_LONG_PRESSED, dlna_screen);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SLEEP_MUSIC], sleep_music_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SLEEP_MUSIC], sleep_page_cb, LV_EVENT_LONG_PRESSED,
+						(void *)(intptr_t)SLEEPTIMER_MUSIC);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SLEEP_AUDIOBOOK], sleep_audiobook_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SLEEP_AUDIOBOOK], sleep_page_cb, LV_EVENT_LONG_PRESSED,
+						(void *)(intptr_t)SLEEPTIMER_AUDIOBOOK);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SLEEP_PODCAST], sleep_podcast_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_SLEEP_PODCAST], sleep_page_cb, LV_EVENT_LONG_PRESSED,
+						(void *)(intptr_t)SLEEPTIMER_PODCAST);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_WIFI_TRANSFER], wifi_transfer_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_WIFI_TRANSFER], open_page_cb, LV_EVENT_LONG_PRESSED, wifitransfer_screen);
+
+	lv_obj_add_event_cb(pod_btns[QP_BTN_GAPLESS], gapless_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_GAPLESS], gapless_page_cb, LV_EVENT_LONG_PRESSED, NULL);
+}
+
+static void pod_build(gui_config_t *cfg) {
+	int scr_w = (int)cfg->screen_width;
+	int scr_h = (int)cfg->screen_height;
+	bool compact = scr_h < 680;
+	int pad_h = 20;
+	int col_gap = 16;
+	int inner_w = scr_w - 2 * pad_h;
+	int half_w = (inner_w - col_gap) / 2;
+	int row1_h = compact ? 182 : (scr_h >= 780 ? 204 : 196);
+	int row2_h = row1_h;
+	int row_gap = compact ? 14 : (scr_h >= 780 ? 20 : 16);
+
+	int conn_pad = compact ? 14 : 16;
+	int conn_gap = 12;
+	pod_conn_btn_sz = (row1_h - 2 * conn_pad - conn_gap) / 2;
+	if (pod_conn_btn_sz > (half_w - 2 * conn_pad - conn_gap) / 2) {
+		pod_conn_btn_sz = (half_w - 2 * conn_pad - conn_gap) / 2;
+	}
+
+	int left_gap = compact ? 12 : 16;
+	pod_left_btn_sz = (row2_h - left_gap) / 2;
+	if (pod_left_btn_sz > (half_w - left_gap) / 2) {
+		pod_left_btn_sz = (half_w - left_gap) / 2;
+	}
+
+	pod_extra_btn_sz = compact ? 84 : (scr_h >= 780 ? 94 : 90);
+
+	pod_root = lv_obj_create(panel);
+	lv_obj_remove_style_all(pod_root);
+	lv_obj_set_ignore_layout(pod_root, true);
+	lv_obj_set_size(pod_root, scr_w, scr_h);
+	lv_obj_set_pos(pod_root, 0, 0);
+	lv_obj_set_scrollable(pod_root, false);
+	lv_obj_set_event_bubble(pod_root, true);
+	lv_obj_set_hidden(pod_root, true);
+
+	// Soft blurred artwork glow behind the frosted modules (1:1 blit when
+	// full-screen backdrop is available; no software scaling or extra veil).
+	pod_bg_img = lv_image_create(pod_root);
+	lv_obj_set_size(pod_bg_img, scr_w, scr_h);
+	lv_obj_set_pos(pod_bg_img, 0, 0);
+	lv_image_set_inner_align(pod_bg_img, LV_IMAGE_ALIGN_CENTER);
+	lv_obj_set_clickable(pod_bg_img, false);
+	lv_obj_set_hidden(pod_bg_img, true);
+
+	int y = (int)cfg->top_bar_height + 6;
+	int top_btn = 40;
+
+	// Mini top bar: '+' (edit control centre) on left, power menu on right.
+	pod_plus_btn = pod_make_glass_circle(pod_root, top_btn, &icon_plus);
+	lv_obj_set_pos(pod_plus_btn, pad_h, y);
+	lv_obj_set_style_border_width(pod_plus_btn, 1, 0);
+	lv_obj_set_style_shadow_width(pod_plus_btn, 0, 0);
+	lv_obj_add_event_cb(pod_plus_btn, pod_ccsettings_cb, LV_EVENT_CLICKED, NULL);
+
+	pod_pwr_btn = pod_make_glass_circle(pod_root, top_btn, &icon_power_off);
+	lv_obj_set_pos(pod_pwr_btn, scr_w - pad_h - top_btn, y);
+	lv_obj_set_style_border_width(pod_pwr_btn, 1, 0);
+	lv_obj_set_style_shadow_width(pod_pwr_btn, 0, 0);
+	lv_obj_add_event_cb(pod_pwr_btn, pod_power_cb, LV_EVENT_CLICKED, NULL);
+	y += top_btn + (compact ? 10 : 14);
+
+	// --- Row 1 Left: 2x2 Connectivity Liquid Glass card ---
+	pod_conn_card = lv_obj_create(pod_root);
+	lv_obj_remove_style_all(pod_conn_card);
+	lv_obj_set_size(pod_conn_card, half_w, row1_h);
+	lv_obj_set_pos(pod_conn_card, pad_h, y);
+	pod_style_glass_box(pod_conn_card, 28);
+	lv_obj_set_style_pad_all(pod_conn_card, conn_pad, 0);
+	lv_obj_set_style_pad_row(pod_conn_card, conn_gap, 0);
+	lv_obj_set_style_pad_column(pod_conn_card, conn_gap, 0);
+	lv_obj_set_flex_flow(pod_conn_card, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(pod_conn_card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_SPACE_BETWEEN);
+	lv_obj_set_scrollable(pod_conn_card, false);
+	lv_obj_set_event_bubble(pod_conn_card, true);
+
+	// --- Row 1 Right: Now Playing Liquid Glass card ---
+	lv_obj_t *media_card = lv_obj_create(pod_root);
+	pod_media_card = media_card;
+	lv_obj_remove_style_all(media_card);
+	lv_obj_set_size(media_card, half_w, row1_h);
+	lv_obj_set_pos(media_card, pad_h + half_w + col_gap, y);
+	pod_style_glass_box(media_card, 28);
+	lv_obj_set_scrollable(media_card, false);
+	lv_obj_set_clickable(media_card, true);
+	lv_obj_set_event_bubble(media_card, true);
+	lv_obj_add_event_cb(media_card, pod_media_card_clicked_cb, LV_EVENT_CLICKED, NULL);
+
+	int mpad = 14;
+	lv_obj_t *art_box = lv_obj_create(media_card);
+	pod_art_box = art_box;
+	lv_obj_remove_style_all(art_box);
+	lv_obj_set_size(art_box, 52, 52);
+	lv_obj_set_pos(art_box, mpad, mpad);
+	lv_obj_set_style_radius(art_box, 12, 0);
+	lv_obj_set_style_clip_corner(art_box, true, 0);
+	lv_obj_set_style_bg_color(art_box, lv_color_make(30, 34, 44), 0);
+	lv_obj_set_style_bg_opa(art_box, LV_OPA_80, 0);
+	lv_obj_set_clickable(art_box, false);
+
+	pod_cover_img = lv_image_create(art_box);
+	lv_obj_set_size(pod_cover_img, 52, 52);
+	lv_image_set_inner_align(pod_cover_img, LV_IMAGE_ALIGN_CENTER);
+	lv_obj_center(pod_cover_img);
+	lv_obj_set_clickable(pod_cover_img, false);
+	lv_obj_set_hidden(pod_cover_img, true);
+
+	pod_cover_note = lv_image_create(art_box);
+	lv_image_set_src(pod_cover_note, &icon_music_note);
+	lv_obj_set_style_image_recolor(pod_cover_note, lv_color_white(), 0);
+	lv_obj_set_style_image_recolor_opa(pod_cover_note, LV_OPA_60, 0);
+	lv_image_set_scale(pod_cover_note, 140);
+	lv_obj_center(pod_cover_note);
+	lv_obj_set_clickable(pod_cover_note, false);
+
+	int text_y = mpad + 52 + (compact ? 8 : 12);
+	pod_title = lv_label_create(media_card);
+	lv_label_set_text(pod_title, "");
+	lv_obj_set_width(pod_title, half_w - 2 * mpad);
+	lv_obj_set_pos(pod_title, mpad, text_y);
+	lv_obj_set_style_text_font(pod_title, &font_ui_20, 0);
+	lv_obj_set_style_text_color(pod_title, lv_color_white(), 0);
+	lv_obj_set_clickable(pod_title, false);
+	scrolltext_apply(pod_title);
+
+	pod_artist = lv_label_create(media_card);
+	lv_label_set_text(pod_artist, "");
+	lv_obj_set_width(pod_artist, half_w - 2 * mpad);
+	lv_obj_set_pos(pod_artist, mpad, text_y + 24);
+	lv_obj_set_style_text_font(pod_artist, &font_ui_16, 0);
+	lv_obj_set_style_text_color(pod_artist, lv_color_white(), 0);
+	lv_obj_set_style_text_opa(pod_artist, LV_OPA_70, 0);
+	lv_obj_set_clickable(pod_artist, false);
+	scrolltext_apply(pod_artist);
+
+	lv_obj_t *m_tr = lv_obj_create(media_card);
+	lv_obj_remove_style_all(m_tr);
+	lv_obj_set_size(m_tr, half_w - 2 * mpad, 44);
+	lv_obj_align(m_tr, LV_ALIGN_BOTTOM_MID, 0, -mpad + 4);
+	lv_obj_set_flex_flow(m_tr, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(m_tr, LV_FLEX_ALIGN_SPACE_AROUND, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_scrollable(m_tr, false);
+	lv_obj_set_event_bubble(m_tr, false);
+
+	pod_prev_btn = make_flat_button(m_tr, 44, prev_cb);
+	lv_obj_set_style_opa(pod_prev_btn, LV_OPA_40, LV_STATE_DISABLED);
+	pod_prev_icon = lv_image_create(pod_prev_btn);
+	lv_image_set_src(pod_prev_icon, &icon_skip_back_large);
+	lv_obj_set_style_image_recolor(pod_prev_icon, lv_color_white(), 0);
+	lv_obj_set_style_image_recolor_opa(pod_prev_icon, LV_OPA_COVER, 0);
+	lv_image_set_scale(pod_prev_icon, 190);
+	lv_obj_center(pod_prev_icon);
+
+	pod_play_btn = make_flat_button(m_tr, 48, play_cb);
+	lv_obj_set_style_opa(pod_play_btn, LV_OPA_40, LV_STATE_DISABLED);
+	pod_play_icon = lv_image_create(pod_play_btn);
+	lv_image_set_src(pod_play_icon, &icon_play_large);
+	lv_obj_set_style_image_recolor(pod_play_icon, lv_color_white(), 0);
+	lv_obj_set_style_image_recolor_opa(pod_play_icon, LV_OPA_COVER, 0);
+	lv_image_set_scale(pod_play_icon, 210);
+	lv_obj_center(pod_play_icon);
+
+	pod_next_btn = make_flat_button(m_tr, 44, next_cb);
+	lv_obj_set_style_opa(pod_next_btn, LV_OPA_40, LV_STATE_DISABLED);
+	pod_next_icon = lv_image_create(pod_next_btn);
+	lv_image_set_src(pod_next_icon, &icon_skip_forward_large);
+	lv_obj_set_style_image_recolor(pod_next_icon, lv_color_white(), 0);
+	lv_obj_set_style_image_recolor_opa(pod_next_icon, LV_OPA_COVER, 0);
+	lv_image_set_scale(pod_next_icon, 190);
+	lv_obj_center(pod_next_icon);
+
+	y += row1_h + row_gap;
+
+	// --- Row 2 Left: 2x2 grid of user's configured circular glass toggles ---
+	pod_left_grid = lv_obj_create(pod_root);
+	lv_obj_remove_style_all(pod_left_grid);
+	lv_obj_set_size(pod_left_grid, half_w, row2_h);
+	lv_obj_set_pos(pod_left_grid, pad_h, y);
+	lv_obj_set_style_pad_row(pod_left_grid, left_gap, 0);
+	lv_obj_set_style_pad_column(pod_left_grid, left_gap, 0);
+	lv_obj_set_flex_flow(pod_left_grid, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(pod_left_grid, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_SPACE_BETWEEN);
+	lv_obj_set_scrollable(pod_left_grid, false);
+	lv_obj_set_event_bubble(pod_left_grid, true);
+
+	// --- Row 2 Right: Tall vertical Brightness & Volume Liquid Glass sliders ---
+	int sl_gap = 14;
+	int sl_w = (half_w - sl_gap) / 2;
+	int sl_x0 = pad_h + half_w + col_gap;
+
+	pod_bright_slider = pod_make_vertical_slider(pod_root, sl_w, row2_h, BRIGHTNESS_FLOOR, 100);
+	lv_obj_set_pos(pod_bright_slider, sl_x0, y);
+	lv_obj_add_event_cb(pod_bright_slider, pod_bright_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_obj_add_event_cb(pod_bright_slider, pod_bright_released_cb, LV_EVENT_RELEASED, NULL);
+
+	pod_bright_icon = lv_image_create(pod_bright_slider);
+	lv_image_set_src(pod_bright_icon, &icon_sun);
+	lv_obj_set_style_image_recolor(pod_bright_icon, lv_color_make(36, 40, 48), 0);
+	lv_obj_set_style_image_recolor_opa(pod_bright_icon, LV_OPA_COVER, 0);
+	lv_obj_align(pod_bright_icon, LV_ALIGN_BOTTOM_MID, 0, -18);
+	lv_obj_set_clickable(pod_bright_icon, false);
+
+	pod_vol_slider = pod_make_vertical_slider(pod_root, sl_w, row2_h, 0, 100);
+	lv_obj_set_pos(pod_vol_slider, sl_x0 + sl_w + sl_gap, y);
+	lv_obj_add_event_cb(pod_vol_slider, pod_vol_slider_cb, LV_EVENT_PRESSED, NULL);
+	lv_obj_add_event_cb(pod_vol_slider, pod_vol_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_obj_add_event_cb(pod_vol_slider, pod_vol_slider_cb, LV_EVENT_RELEASED, NULL);
+	lv_obj_add_event_cb(pod_vol_slider, pod_vol_slider_cb, LV_EVENT_PRESS_LOST, NULL);
+
+	pod_vol_icon = lv_image_create(pod_vol_slider);
+	lv_image_set_src(pod_vol_icon, &icon_volume_high);
+	lv_obj_set_style_image_recolor(pod_vol_icon, lv_color_make(36, 40, 48), 0);
+	lv_obj_set_style_image_recolor_opa(pod_vol_icon, LV_OPA_COVER, 0);
+	lv_obj_align(pod_vol_icon, LV_ALIGN_BOTTOM_MID, 0, -18);
+	lv_obj_set_clickable(pod_vol_icon, false);
+
+	y += row2_h + row_gap;
+
+	// --- Row 3: Extra configured controls (shown only when >8 buttons enabled) ---
+	int extra_h = scr_h - y - 34;
+	if (extra_h < pod_extra_btn_sz) {
+		extra_h = pod_extra_btn_sz;
+	}
+	int extra_col_gap = (inner_w - 4 * pod_extra_btn_sz) / 3;
+	if (extra_col_gap < 8) {
+		extra_col_gap = 8;
+	}
+	pod_extra_row = lv_obj_create(pod_root);
+	lv_obj_remove_style_all(pod_extra_row);
+	lv_obj_set_size(pod_extra_row, inner_w, extra_h);
+	lv_obj_set_pos(pod_extra_row, pad_h, y);
+	lv_obj_set_style_pad_column(pod_extra_row, extra_col_gap, 0);
+	lv_obj_set_style_pad_row(pod_extra_row, 12, 0);
+	lv_obj_set_flex_flow(pod_extra_row, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(pod_extra_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+	lv_obj_set_scroll_dir(pod_extra_row, LV_DIR_VER);
+	lv_obj_set_scrollbar_mode(pod_extra_row, LV_SCROLLBAR_MODE_OFF);
+	lv_obj_set_event_bubble(pod_extra_row, true);
+	lv_obj_set_hidden(pod_extra_row, true);
+
+	pod_create_all_buttons(pod_left_grid, pod_left_btn_sz);
+}
+
+bool quickpanel_pod_style(void) {
+	if (!panel) {
+		return config_get_int("quickpanel", "pod_style", 0) != 0;
+	}
+	return pod_style;
+}
+
+void quickpanel_set_pod_style(bool on) {
+	pod_style = on;
+	config_set_int("quickpanel", "pod_style", on ? 1 : 0);
+	config_save();
+	pod_apply_style();
+	if (panel_open && pod_style) {
+		pod_refresh_media();
+		pod_refresh_controls();
+		pod_refresh_sliders();
+	}
+}
+
+void quickpanel_release_backdrop(void) {
+	pod_shown_backdrop = NULL;
+	if (pod_bg_img) {
+		lv_image_set_src(pod_bg_img, NULL);
+		lv_obj_set_hidden(pod_bg_img, true);
+	}
+}
+
 // The rounded surface each half of the panel sits on. Both cards are the same
 // size and stack from the top of the sheet with one gap between them, so
 // together they fill the screen instead of floating in the middle of it.
@@ -2345,6 +3443,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_scrollable(close_btn, false);
 
 	lv_obj_t *hint = lv_image_create(close_btn);
+	close_hint_icon = hint;
 	lv_image_set_src(hint, &icon_control_center_line);
 	lv_obj_add_style(hint, &theme_style_icon, 0);
 	lv_obj_set_style_image_opa(hint, LV_OPA_60, 0);
@@ -2359,6 +3458,16 @@ void quickpanel_init(gui_config_t *cfg) {
 	// exist to arrange.
 	order_load();
 	order_apply();
+
+	// Pod Control Centre layer, kept ready for instant switching.
+	panel_pad_h = cfg->padding;
+	panel_pad_top = PANEL_PAD_TOP(cfg);
+	pod_style = config_get_int("quickpanel", "pod_style", 0) != 0;
+	pod_build(cfg);
+	pod_apply_order();
+	lv_obj_move_foreground(close_btn);
+	pod_apply_style();
+	theme_register_refresh(pod_refresh_theme);
 
 	poll_timer = lv_timer_create(poll_cb, PANEL_POLL_MS, NULL);
 	lv_timer_pause(poll_timer);

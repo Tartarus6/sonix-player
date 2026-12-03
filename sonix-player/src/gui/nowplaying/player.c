@@ -3253,6 +3253,7 @@ static void reload_cover(const char *filepath) {
 	if (cover_release_cb) {
 		cover_release_cb();
 	}
+	quickpanel_release_backdrop();
 
 	// Detach the old pixels before freeing them, so nothing can draw from a
 	// buffer that's already gone. The placeholder covers the gap while the
