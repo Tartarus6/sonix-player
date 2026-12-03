@@ -1441,6 +1441,7 @@ static void cover_accent_cb(lv_event_t *e) {
 static lv_obj_t *layout_standard_pill;
 static lv_obj_t *layout_alternative_pill;
 static lv_obj_t *layout_studio_pill;
+static lv_obj_t *layout_pod_pill;
 
 static void layout_refresh(void) {
 	if (!layout_standard_pill) {
@@ -1450,6 +1451,7 @@ static void layout_refresh(void) {
 	settingsrow_pill_active(layout_standard_pill, chosen == PLAYER_LAYOUT_STANDARD);
 	settingsrow_pill_active(layout_alternative_pill, chosen == PLAYER_LAYOUT_ALTERNATIVE);
 	settingsrow_pill_active(layout_studio_pill, chosen == PLAYER_LAYOUT_STUDIO);
+	settingsrow_pill_active(layout_pod_pill, chosen == PLAYER_LAYOUT_POD);
 }
 
 static void layout_pick_cb(lv_event_t *e) {
@@ -1570,6 +1572,8 @@ static void build_nowplaying_page(gui_config_t *cfg) {
 		settingsrow_pill(layout_pills, "musicsettings_layout_alternative", PLAYER_LAYOUT_ALTERNATIVE, layout_pick_cb);
 	layout_studio_pill =
 		settingsrow_pill(layout_pills, "musicsettings_layout_studio", PLAYER_LAYOUT_STUDIO, layout_pick_cb);
+	layout_pod_pill =
+		settingsrow_pill(layout_pills, "musicsettings_layout_pod", PLAYER_LAYOUT_POD, layout_pick_cb);
 
 	layout_refresh();
 	theme_register_refresh(layout_refresh);
