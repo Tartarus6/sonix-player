@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <iconv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -621,6 +622,84 @@ static bool cue_parse_wav(const char *wav_path, cue_sheet_t *out) {
 	return true;
 }
 
+static bool iconv_all(const char *from, const unsigned char *in, size_t in_len, char *out, size_t out_size) {
+	if (out_size == 0) {
+		return false;
+	}
+
+	iconv_t cd = iconv_open("UTF-8", from);
+	if (cd == (iconv_t)-1) {
+		return false;
+	}
+
+	char *inbuf = (char *)in;
+	size_t inleft = in_len;
+	char *outbuf = out;
+	size_t outleft = out_size - 1;
+	size_t result = iconv(cd, &inbuf, &inleft, &outbuf, &outleft);
+	iconv_close(cd);
+
+	if (result == (size_t)-1 || inleft != 0) {
+		return false;
+	}
+
+	*outbuf = '\0';
+	return true;
+}
+
+static bool gbk_roundtrip(const unsigned char *original, size_t original_len, const char *converted, size_t converted_len) {
+	char *back = malloc(original_len + 1);
+	if (!back) {
+		return false;
+	}
+
+	iconv_t cd = iconv_open("GBK", "UTF-8");
+	if (cd == (iconv_t)-1) {
+		free(back);
+		return false;
+	}
+
+	char *inbuf = (char *)converted;
+	size_t inleft = converted_len;
+	char *outbuf = back;
+	size_t outleft = original_len + 1;
+	size_t result = iconv(cd, &inbuf, &inleft, &outbuf, &outleft);
+	iconv_close(cd);
+
+	bool ok = result != (size_t)-1 && inleft == 0 && (size_t)(outbuf - back) == original_len &&
+			  memcmp(back, original, original_len) == 0;
+	free(back);
+	return ok;
+}
+
+static size_t cue_to_utf8(const unsigned char *in, size_t in_len, char *out, size_t out_size) {
+	if (out_size == 0) {
+		return 0;
+	}
+
+	// A UTF-8 BOM at the start is not content.
+	if (in_len >= 3 && in[0] == 0xEF && in[1] == 0xBB && in[2] == 0xBF) {
+		in += 3;
+		in_len -= 3;
+	}
+
+	if (iconv_all("UTF-8", in, in_len, out, out_size)) {
+		return strlen(out);
+	}
+	if (iconv_all("GBK", in, in_len, out, out_size)) {
+		size_t converted_len = strlen(out);
+		if (gbk_roundtrip(in, in_len, out, converted_len)) {
+			return converted_len;
+		}
+	}
+
+	// Fall back to raw bytes when neither transcoding succeeds.
+	size_t copy_len = in_len < out_size - 1 ? in_len : out_size - 1;
+	memcpy(out, in, copy_len);
+	out[copy_len] = '\0';
+	return copy_len;
+}
+
 bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 	if (!cue_path || !cue_path[0] || !out) {
 		return false;
@@ -633,8 +712,45 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 
 	memset(out, 0, sizeof(*out));
 
-	FILE *f = fopen(cue_path, "rb");
+	FILE *src = fopen(cue_path, "rb");
+	if (!src) {
+		return false;
+	}
+
+	if (fseek(src, 0, SEEK_END) != 0) {
+		fclose(src);
+		return false;
+	}
+	long raw_len_long = ftell(src);
+	if (raw_len_long < 0) {
+		fclose(src);
+		return false;
+	}
+	rewind(src);
+
+	size_t raw_len = (size_t)raw_len_long;
+	unsigned char *raw = malloc(raw_len + 1);
+	char *utf8 = malloc(raw_len * 4 + 1);
+	if (!raw || !utf8) {
+		free(raw);
+		free(utf8);
+		fclose(src);
+		return false;
+	}
+	if (raw_len > 0 && fread(raw, 1, raw_len, src) != raw_len) {
+		free(raw);
+		free(utf8);
+		fclose(src);
+		return false;
+	}
+	fclose(src);
+
+	size_t utf8_len = cue_to_utf8(raw, raw_len, utf8, raw_len * 4 + 1);
+	free(raw);
+
+	FILE *f = fmemopen(utf8, utf8_len, "r");
 	if (!f) {
+		free(utf8);
 		return false;
 	}
 
@@ -769,6 +885,7 @@ bool cue_parse(const char *cue_path, cue_sheet_t *out) {
 	}
 
 	fclose(f);
+	free(utf8);
 
 	if (!have_file || count == 0) {
 		return false;
