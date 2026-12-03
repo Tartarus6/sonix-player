@@ -476,6 +476,10 @@ bool screensaver_prepare(void) {
 	bool waking = power_screen_is_on();
 
 	if (screensaver_is_visible()) {
+		lv_anim_delete(saver, anim_y_cb);
+		sliding_out = false;
+		lv_obj_set_y(saver, 0);
+		lv_obj_move_foreground(saver);
 		collect_next();
 		if (waking) {
 			promote_next();

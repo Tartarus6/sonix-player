@@ -190,6 +190,16 @@ static void backlight_write(long value) {
 	}
 }
 
+// Put PWM all the way to zero right before blanking so the unblank settle and
+// FBIOPUT_VSCREENINFO kick on wake happen in the dark, with no visible blink
+// before fade_up_quickly() brings the backlight up.
+static void backlight_off(void) {
+	g_hw_brightness = 0;
+	if (g_cfg.brightness_path) {
+		write_long_to_file(g_cfg.brightness_path, 0);
+	}
+}
+
 // Smoothly ramp the backlight from its current level to target, mirroring the
 // stock/Rockbox dim-to-off feel. Blocking, but only for ~200ms during a screen
 // transition (the UI isn't visible mid-transition anyway).
@@ -1500,14 +1510,14 @@ void power_screen_off(void) {
 
 	set_indevs_enabled(false); // no touch events into LVGL while the panel is down
 	fade_to(BRIGHTNESS_MIN);   // smooth dim down
+	backlight_off();		   // keep PWM at zero through blank and wake settle
 	screen_power(false);
 
 	// With the panel dark, draw what the next wake should open on straight
-	// into the framebuffer. Unblanking presents whatever the framebuffer
-	// already holds, and it holds the last thing drawn, so without this the
-	// page underneath flashes up before the screensaver however early the wake
-	// hook runs. Done here it costs one invisible frame and the wake shows the
-	// right thing from its very first scan-out.
+	// into the framebuffer and mirror it onto both double-buffered pages.
+	// Unblanking presents whatever the framebuffer already holds (and may
+	// reset scan-out to page 0 before display_wake_begin() re-pans), so
+	// syncing both pages guarantees the underlying UI can never flash up.
 	if (g_wake_hook && g_wake_hook()) {
 		lv_obj_invalidate(lv_layer_top());
 		lv_obj_t *scr = lv_screen_active();
@@ -1515,6 +1525,7 @@ void power_screen_off(void) {
 			lv_obj_invalidate(scr);
 		}
 		lv_refr_now(g_disp);
+		display_sync_pages(g_disp);
 	}
 
 	// Stop rendering entirely while the panel is dark (physical buttons live
@@ -1627,7 +1638,9 @@ void power_screen_on(void) {
 	// panel is still off -- only the areas that changed, as the dark used to
 	// draw them as they came.
 	lv_refr_now(g_disp);
+	display_sync_pages(g_disp);
 
+	backlight_off();
 	screen_power(true);			 // panel, backlight and touch controller back up
 	usleep(SCREEN_ON_SETTLE_US); // let the panel + backlight finish re-initializing
 	set_indevs_enabled(true);

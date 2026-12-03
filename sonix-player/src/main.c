@@ -1174,6 +1174,7 @@ static lv_display_t *init_host_display(void) {
 // No panel to re-arm on the host: the SDL window never blanks.
 void display_wake_begin(lv_display_t *disp) { (void)disp; }
 void display_wake_end(lv_display_t *disp) { (void)disp; }
+void display_sync_pages(lv_display_t *disp) { (void)disp; }
 
 // The folder that stands in for the memory card: SONIX_SD_ROOT, else the
 // documents folder named by XDG, else ~/Documents or ~/Documenti.
@@ -1595,6 +1596,20 @@ void display_wake_end(lv_display_t *disp) {
 		return; // the wake repaint's own flush pans to the freshly drawn page
 	}
 	lv_linux_fbdev_set_force_refresh(disp, false);
+}
+
+void display_sync_pages(lv_display_t *disp) {
+	(void)disp;
+	if (!fb_mem || fb_page_size == 0) {
+		return;
+	}
+	uint8_t *front = fb_mem + (fb_var.yoffset ? fb_page_size : 0);
+	uint8_t *back = fb_mem + (fb_var.yoffset ? 0 : fb_page_size);
+	memcpy(back, front, fb_page_size);
+	if (fb_rotated) {
+		area_clear(&rot_page_pending[0]);
+		area_clear(&rot_page_pending[1]);
+	}
 }
 
 // Frees the RAM pages once the refresh that may still be reading them is
