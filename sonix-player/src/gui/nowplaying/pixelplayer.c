@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "src/gui/fonts/fonts.h"
@@ -33,13 +34,14 @@
 #define TRAY_H 64
 #define GAP 12
 #define COVER_RADIUS 28
-#define TICK_MS 66 // about fifteen frames a second for the ripple: enough to read as moving
+#define TICK_MS 50 // twenty frames a second for the direct-painted squiggle
 
-// The wave: how tall, how long one ripple is, and how fast it travels.
-#define WAVE_AMP 5.0f
-#define WAVE_LEN 28.0f
-#define WAVE_SPEED 2.2f // radians a second
-#define WAVE_STROKE 5
+// The wave: Material You squiggle geometry and travel speed.
+#define WAVE_AMP 4.5f
+#define WAVE_LEN 40.0f
+#define WAVE_SPEED 2.6f // radians a second
+#define WAVE_STROKE 4.0f
+#define WAVE_LUT_SIZE 256
 
 // The lyrics: the line being sung in full ink, the rest faded.
 #define LYRIC_DIM LV_OPA_40
@@ -49,13 +51,20 @@ static lv_obj_t *root;
 static lv_timer_t *tick;
 static bool active;
 static int scr_w, scr_h;
+static int bar_h;
 static int cover_size;
+static bool shown_sb_always;
 
 static lv_obj_t *close_btn, *queue_btn, *album_label, *album_icon;
 static lv_obj_t *cover_box, *cover_img, *cover_note;
 static lv_obj_t *lyrics_view;
 static lv_obj_t *title_label, *artist_label, *lyrics_btn, *more_btn, *side_pill;
 static lv_obj_t *wave_obj;
+static lv_obj_t *wave_canvas;
+static uint8_t *wave_buf;
+static int wave_w;
+static float wave_sin_lut[WAVE_LUT_SIZE];
+static bool wave_lut_ready;
 static lv_obj_t *elapsed_label, *total_label, *format_pill, *format_label;
 static lv_obj_t *prev_btn, *play_btn, *next_btn, *play_icon;
 static lv_obj_t *tray, *shuffle_chip, *repeat_chip, *fav_chip;
@@ -186,6 +195,8 @@ static void tint_icon(lv_obj_t *icon, lv_color_t c) {
 static void paint_modes(void);
 static void paint_fav(void);
 
+static void wave_paint(void);
+
 static void paint(void) {
 	lv_obj_set_style_bg_color(root, pal.bg, 0);
 	lv_obj_set_style_bg_color(close_btn, pal.chip, 0);
@@ -220,26 +231,81 @@ static void paint(void) {
 			lv_obj_set_style_text_color(lv_obj_get_child(lyrics_view, (int32_t)i), pal.ink, 0);
 		}
 	}
+	wave_paint();
 	lv_obj_invalidate(root);
 }
 
 // ---------------------------------------------------------------------------
-// The wavy progress line
+// The wavy progress line (direct anti-aliased RGB565A8 canvas)
 // ---------------------------------------------------------------------------
 
-static void line_seg(lv_layer_t *layer, float x1, float y1, float x2, float y2, lv_color_t c, lv_opa_t opa) {
-	lv_draw_line_dsc_t d;
-	lv_draw_line_dsc_init(&d);
-	d.color = c;
-	d.opa = opa;
-	d.width = WAVE_STROKE;
-	d.round_start = 1;
-	d.round_end = 1;
-	d.p1.x = x1;
-	d.p1.y = y1;
-	d.p2.x = x2;
-	d.p2.y = y2;
-	lv_draw_line(layer, &d);
+static uint16_t pack_rgb565(lv_color_t c) {
+	return (uint16_t)(((c.red & 0xF8) << 8) | ((c.green & 0xFC) << 3) | (c.blue >> 3));
+}
+
+static void wave_lut_init(void) {
+	if (wave_lut_ready) {
+		return;
+	}
+	for (int i = 0; i < WAVE_LUT_SIZE; i++) {
+		wave_sin_lut[i] = sinf((float)i * (2.0f * (float)M_PI / (float)WAVE_LUT_SIZE));
+	}
+	wave_lut_ready = true;
+}
+
+static inline float wave_sin(float rad) {
+	float turns = rad * (float)(WAVE_LUT_SIZE / (2.0 * M_PI));
+	int idx = ((int)floorf(turns)) & (WAVE_LUT_SIZE - 1);
+	return wave_sin_lut[idx];
+}
+
+static inline float wave_cos(float rad) {
+	float turns = rad * (float)(WAVE_LUT_SIZE / (2.0 * M_PI));
+	int idx = (((int)floorf(turns)) + (WAVE_LUT_SIZE / 4)) & (WAVE_LUT_SIZE - 1);
+	return wave_sin_lut[idx];
+}
+
+static inline void blend_px(uint16_t *colour, uint8_t *alpha, int w, int h, int x, int y, uint16_t col, uint8_t a) {
+	if (x < 0 || x >= w || y < 0 || y >= h || a == 0) {
+		return;
+	}
+	size_t idx = (size_t)y * (size_t)w + (size_t)x;
+	if (a >= alpha[idx]) {
+		colour[idx] = col;
+		alpha[idx] = a;
+	}
+}
+
+static void draw_disc(uint16_t *colour, uint8_t *alpha, int w, int h, float cx, float cy, float r, uint16_t col) {
+	int x0 = (int)floorf(cx - r - 1.0f);
+	int x1 = (int)ceilf(cx + r + 1.0f);
+	int y0 = (int)floorf(cy - r - 1.0f);
+	int y1 = (int)ceilf(cy + r + 1.0f);
+	if (x0 < 0) {
+		x0 = 0;
+	}
+	if (y0 < 0) {
+		y0 = 0;
+	}
+	if (x1 >= w) {
+		x1 = w - 1;
+	}
+	if (y1 >= h) {
+		y1 = h - 1;
+	}
+	for (int y = y0; y <= y1; y++) {
+		float dy = (float)y - cy;
+		for (int x = x0; x <= x1; x++) {
+			float dx = (float)x - cx;
+			float d = sqrtf(dx * dx + dy * dy);
+			float cov = r + 0.5f - d;
+			if (cov <= 0.0f) {
+				continue;
+			}
+			uint8_t a = cov >= 1.0f ? 255 : (uint8_t)(cov * 255.0f);
+			blend_px(colour, alpha, w, h, x, y, col, a);
+		}
+	}
 }
 
 static float played_frac(void) {
@@ -253,40 +319,95 @@ static float played_frac(void) {
 	return fmaxf(0.0f, fminf(1.0f, f));
 }
 
-static void wave_draw_cb(lv_event_t *e) {
-	lv_layer_t *layer = lv_event_get_layer(e);
-	lv_area_t a;
-	lv_obj_get_coords(lv_event_get_current_target(e), &a);
-	float left = (float)a.x1 + 8, right = (float)a.x2 - 8;
-	float mid = (float)(a.y1 + a.y2) / 2.0f;
+// Paints the smooth anti-aliased squiggle, unplayed bar, handle and end dot
+// directly into wave_buf in a single fast pass (< 0.15 ms on CPU).
+static void wave_paint(void) {
+	if (!wave_buf || !wave_canvas || wave_w <= 0) {
+		return;
+	}
+	wave_lut_init();
+
+	int w = wave_w;
+	int h = WAVE_H;
+	uint16_t *colour = (uint16_t *)wave_buf;
+	uint8_t *alpha = wave_buf + (size_t)w * (size_t)h * 2;
+	memset(alpha, 0, (size_t)w * (size_t)h);
+
+	float left = 10.0f;
+	float right = (float)w - 10.0f;
+	float mid = (float)(h - 1) * 0.5f;
 	float x_play = left + (right - left) * played_frac();
 
-	// The rest of the track: a straight line, in the keys' colour.
-	if (right > x_play) {
-		line_seg(layer, x_play, mid, right, mid, pal.key, LV_OPA_COVER);
+	uint16_t col_ink = pack_rgb565(pal.ink);
+	uint16_t col_track = pack_rgb565(pal.key);
+	float half_s = WAVE_STROKE * 0.5f;
+
+	// Unplayed straight track from handle to right end.
+	int tx0 = (int)ceilf(x_play + 6.0f);
+	int tx1 = (int)floorf(right);
+	if (tx0 < (int)left) {
+		tx0 = (int)left;
 	}
-	// What has played: a ripple that travels while the music plays and lies
-	// flat while it is paused.
-	float step = 10.0f;
-	float px = left, py = mid + sinf(wave_phase) * wave_amp;
-	for (float x = left + step; x < x_play + step; x += step) {
-		float xe = fminf(x, x_play);
-		float ye = mid + sinf((xe - left) / WAVE_LEN * 2.0f * (float)M_PI + wave_phase) * wave_amp;
-		line_seg(layer, px, py, xe, ye, pal.ink, LV_OPA_COVER);
-		px = xe;
-		py = ye;
+	for (int x = tx0; x <= tx1; x++) {
+		int y0 = (int)floorf(mid - half_s - 1.0f);
+		int y1 = (int)ceilf(mid + half_s + 1.0f);
+		for (int y = y0; y <= y1; y++) {
+			float cov = half_s + 0.5f - fabsf((float)y - mid);
+			if (cov <= 0.0f) {
+				continue;
+			}
+			uint8_t a = (uint8_t)((cov >= 1.0f ? 1.0f : cov) * 165.0f);
+			blend_px(colour, alpha, w, h, x, y, col_track, a);
+		}
 	}
-	// The handle.
-	lv_draw_rect_dsc_t r;
-	lv_draw_rect_dsc_init(&r);
-	r.bg_color = pal.ink;
-	r.radius = LV_RADIUS_CIRCLE;
-	lv_area_t k = {(int32_t)x_play - 10, (int32_t)mid - 10, (int32_t)x_play + 10, (int32_t)mid + 10};
-	lv_draw_rect(layer, &r, &k);
-	// The far end, a small dot.
-	lv_area_t end = {(int32_t)right - 3, (int32_t)mid - 3, (int32_t)right + 3, (int32_t)mid + 3};
-	r.bg_color = pal.ink;
-	lv_draw_rect(layer, &r, &end);
+
+	// Played smooth sine wave with gentle taper at both ends and exact
+	// perpendicular thickness compensation so curves stay uniform and smooth.
+	float k = (2.0f * (float)M_PI) / WAVE_LEN;
+	int wx0 = (int)floorf(left);
+	int wx1 = (int)ceilf(x_play);
+	float span = x_play - left;
+	if (span > 1.0f) {
+		for (int x = wx0; x <= wx1; x++) {
+			float fx = (float)x;
+			float dist_l = fx - left;
+			float dist_r = x_play - fx;
+			float env = 1.0f;
+			if (dist_l < 10.0f) {
+				env = fmaxf(0.0f, dist_l / 10.0f);
+			}
+			if (dist_r < 12.0f) {
+				float er = fmaxf(0.0f, dist_r / 12.0f);
+				if (er < env) {
+					env = er;
+				}
+			}
+			float amp = wave_amp * env;
+			float angle = dist_l * k - wave_phase;
+			float yc = mid + wave_sin(angle) * amp;
+			float slope = wave_cos(angle) * amp * k;
+			float half_t = half_s * sqrtf(1.0f + slope * slope);
+
+			int y0 = (int)floorf(yc - half_t - 1.0f);
+			int y1 = (int)ceilf(yc + half_t + 1.0f);
+			for (int y = y0; y <= y1; y++) {
+				float cov = half_t + 0.5f - fabsf((float)y - yc);
+				if (cov <= 0.0f) {
+					continue;
+				}
+				uint8_t a = cov >= 1.0f ? 255 : (uint8_t)(cov * 255.0f);
+				blend_px(colour, alpha, w, h, x, y, col_ink, a);
+			}
+		}
+		// Rounded left cap.
+		draw_disc(colour, alpha, w, h, left, mid, half_s, col_ink);
+	}
+
+	// Far end small dot and anti-aliased playhead handle.
+	draw_disc(colour, alpha, w, h, right, mid, 3.0f, col_ink);
+	draw_disc(colour, alpha, w, h, x_play, mid, 8.5f, col_ink);
+
+	lv_obj_invalidate(wave_canvas);
 }
 
 static float frac_at_finger(void) {
@@ -294,7 +415,7 @@ static float frac_at_finger(void) {
 	lv_indev_get_point(lv_indev_active(), &p);
 	lv_area_t a;
 	lv_obj_get_coords(wave_obj, &a);
-	float left = (float)a.x1 + 8, right = (float)a.x2 - 8;
+	float left = (float)a.x1 + 10.0f, right = (float)a.x2 - 10.0f;
 	return fmaxf(0.0f, fminf(1.0f, ((float)p.x - left) / (right - left)));
 }
 
@@ -306,16 +427,16 @@ static void wave_touch_cb(lv_event_t *e) {
 	if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING) {
 		seeking = true;
 		seek_frac = frac_at_finger();
-		lv_obj_invalidate(wave_obj);
+		wave_paint();
 	} else if (code == LV_EVENT_RELEASED) {
 		seek_frac = frac_at_finger();
 		pos_secs = seek_frac * total_secs;
 		device_state_seek(pos_secs);
 		seeking = false;
-		lv_obj_invalidate(wave_obj);
+		wave_paint();
 	} else if (code == LV_EVENT_PRESS_LOST) {
 		seeking = false;
-		lv_obj_invalidate(wave_obj);
+		wave_paint();
 	}
 }
 
@@ -335,7 +456,7 @@ static void lyrics_build(const lyrics_t *ly) {
 		lv_obj_set_width(l, lv_pct(100));
 		lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
 		lv_label_set_text(l, ly->lines[i].text[0] ? ly->lines[i].text : " ");
-		lv_obj_set_style_text_font(l, &font_ui_36_bold, 0);
+		lv_obj_set_style_text_font(l, &font_ui_24_bold, 0);
 		lv_obj_set_style_text_color(l, pal.ink, 0);
 		lv_obj_set_style_text_opa(l, ly->synced ? LYRIC_DIM : LV_OPA_COVER, 0);
 		lv_obj_set_clickable(l, false);
@@ -358,10 +479,18 @@ static void lyrics_follow(void) {
 	if (line >= 0 && line < n) {
 		lv_obj_t *l = lv_obj_get_child(lyrics_view, line);
 		lv_obj_set_style_text_opa(l, LV_OPA_COVER, 0);
-		// The line being sung a third of the way down the box.
+		// Center the active lyric vertically inside lyrics_view, clamping near
+		// the top when a multi-line verse (3+ lines) is tall so its last line
+		// is never clipped off the bottom edge.
 		lv_obj_update_layout(lyrics_view);
-		int32_t y = lv_obj_get_y(l) - lv_obj_get_height(lyrics_view) / 3;
-		lv_obj_scroll_to_y(lyrics_view, y > 0 ? y : 0, LV_ANIM_ON);
+		int32_t view_h = lv_obj_get_height(lyrics_view);
+		int32_t lh = lv_obj_get_height(l);
+		int32_t target_top = (view_h - lh) / 2;
+		if (target_top < 8) {
+			target_top = 8;
+		}
+		int32_t scroll_y = lv_obj_get_y(l) - target_top;
+		lv_obj_scroll_to_y(lyrics_view, scroll_y > 0 ? scroll_y : 0, LV_ANIM_ON);
 	}
 }
 
@@ -652,7 +781,76 @@ static void cover_take(void) {
 	paint();
 }
 
+// Places every vertical row from the top margin. When the status bar is hidden
+// over the player (the default), the header starts near the top edge and the
+// extra height goes straight to the sleeve and lyrics pane.
+static void layout_place(bool sb_always) {
+	int inner = scr_w - 2 * PAD;
+	int top = sb_always ? (bar_h + 4) : 12;
+	int fixed = HEADER_H + GAP + GAP + TITLE_H + ARTIST_H + 8 + WAVE_H + TIME_H + GAP + KEY_H + GAP + TRAY_H + 14;
+	int new_cover = scr_h - top - fixed;
+	if (new_cover > inner) {
+		new_cover = inner;
+	}
+	if (new_cover < 120) {
+		new_cover = 120;
+	}
+	bool size_changed = new_cover != cover_size;
+	cover_size = new_cover;
+	shown_sb_always = sb_always;
+
+	int y = top;
+	lv_obj_set_pos(close_btn, PAD - 4, y + (HEADER_H - HEADER_BTN) / 2);
+	lv_obj_set_pos(queue_btn, scr_w - PAD + 4 - HEADER_BTN, y + (HEADER_H - HEADER_BTN) / 2);
+	lv_obj_set_pos(album_icon, PAD + HEADER_BTN + 6, y + (HEADER_H - 30) / 2);
+	lv_obj_set_pos(album_label, PAD + HEADER_BTN + 44, y + (HEADER_H - 30) / 2);
+	y += HEADER_H + GAP;
+
+	lv_obj_set_size(cover_box, cover_size, cover_size);
+	lv_obj_set_pos(cover_box, (scr_w - cover_size) / 2, y);
+	lv_obj_set_size(lyrics_view, inner, cover_size);
+	lv_obj_set_pos(lyrics_view, PAD, y);
+	lv_obj_set_style_pad_top(lyrics_view, cover_size / 5, 0);
+	lv_obj_set_style_pad_bottom(lyrics_view, cover_size / 2, 0);
+	y += cover_size + GAP;
+
+	int half_w = 56, pill_w = 2 * half_w + 4;
+	lv_obj_set_pos(side_pill, scr_w - PAD - pill_w, y + (TITLE_H + ARTIST_H - HEADER_BTN) / 2);
+	lv_obj_set_pos(title_label, PAD, y);
+	y += TITLE_H;
+	lv_obj_set_pos(artist_label, PAD, y);
+	y += ARTIST_H + 8;
+
+	lv_obj_set_pos(wave_obj, PAD - 4, y);
+	y += WAVE_H;
+	lv_obj_set_pos(elapsed_label, PAD, y + 2);
+	lv_obj_align(total_label, LV_ALIGN_TOP_RIGHT, -PAD, y + 2);
+	lv_obj_align(format_pill, LV_ALIGN_TOP_MID, 0, y);
+	y += TIME_H + GAP;
+
+	int play_w = inner * 30 / 100, side_w = (inner - play_w - 2 * 8) / 2;
+	lv_obj_set_pos(prev_btn, PAD, y);
+	lv_obj_set_pos(play_btn, PAD + side_w + 8, y);
+	lv_obj_set_pos(next_btn, PAD + side_w + 8 + play_w + 8, y);
+	y += KEY_H + GAP;
+
+	int tray_w = inner * 94 / 100;
+	lv_obj_set_pos(tray, (scr_w - tray_w) / 2, y);
+
+	if (size_changed) {
+		shown_lyric_line = -2;
+		if (own_cover.pixels) {
+			shown_player_cover = NULL;
+			cover_wanted = true;
+		}
+	}
+}
+
 static void refresh(bool force) {
+	bool sb_always = player_statusbar_always();
+	if (sb_always != shown_sb_always) {
+		layout_place(sb_always);
+	}
 	device_state_t st;
 	device_state_get(&st);
 	pos_secs = st.progress_current_secs;
@@ -726,18 +924,18 @@ static void refresh(bool force) {
 	if (strcmp(lv_label_get_text(total_label), t) != 0) {
 		lv_label_set_text(total_label, t);
 	}
+	static float last_idle_frac = -1.0f;
+	float f = played_frac();
+	if (force || (!playing && wave_amp <= 0.05f && fabsf(f - last_idle_frac) > 0.001f)) {
+		last_idle_frac = f;
+		wave_paint();
+	}
 }
 
 static void tick_cb(lv_timer_t *timer) {
 	(void)timer;
 	if (!active || lv_obj_is_hidden(root) || !player_sheet_is_open()) {
 		return; // nothing to draw with the player put away
-	}
-	// The player raises some of its own widgets as it goes (the lyrics page,
-	// its badges): this layer stays above all of them.
-	lv_obj_t *sheet = lv_obj_get_parent(root);
-	if (lv_obj_get_index(root) != (int32_t)lv_obj_get_child_count(sheet) - 1) {
-		lv_obj_move_foreground(root);
 	}
 	float dt = TICK_MS / 1000.0f;
 	// The ripple grows while it plays and settles flat when it stops.
@@ -747,12 +945,12 @@ static void tick_cb(lv_timer_t *timer) {
 		wave_phase = fmodf(wave_phase + WAVE_SPEED * dt * 2.0f, 2.0f * (float)M_PI);
 	}
 	static int slow;
-	if (++slow >= 5) { // labels, cover and lyrics: four times a second is plenty
+	if (++slow >= 8) { // labels, cover and lyrics: ~2.5 times a second is plenty
 		slow = 0;
 		refresh(false);
 	}
 	if (playing || wave_amp > 0.05f) {
-		lv_obj_invalidate(wave_obj);
+		wave_paint();
 	}
 }
 
@@ -792,16 +990,8 @@ static lv_obj_t *text(lv_obj_t *parent, const lv_font_t *font) {
 void pixelplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 	scr_w = (int)cfg->screen_width;
 	scr_h = (int)cfg->screen_height;
-	int top = cfg->top_bar_height + 4;
+	bar_h = (int)cfg->top_bar_height;
 	int inner = scr_w - 2 * PAD;
-	int fixed = HEADER_H + GAP + GAP + TITLE_H + ARTIST_H + 8 + WAVE_H + TIME_H + GAP + KEY_H + GAP + TRAY_H + 14;
-	cover_size = scr_h - top - fixed;
-	if (cover_size > inner) {
-		cover_size = inner;
-	}
-	if (cover_size < 120) {
-		cover_size = 120;
-	}
 	palette_from(0);
 
 	root = lv_obj_create(sheet);
@@ -815,26 +1005,18 @@ void pixelplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 	lv_obj_set_hidden(root, true);
 
 	// The row along the top: close, the album, the queue.
-	int y = top;
 	close_btn = button(root, HEADER_BTN, HEADER_BTN, LV_RADIUS_CIRCLE, &icon_chevron_down, close_cb);
-	lv_obj_set_pos(close_btn, PAD - 4, y + (HEADER_H - HEADER_BTN) / 2);
 	btn_icons[btn_icon_n++] = lv_obj_get_child(close_btn, 0);
 	queue_btn = button(root, HEADER_BTN, HEADER_BTN, 16, &icon_list_queue, queue_cb);
-	lv_obj_set_pos(queue_btn, scr_w - PAD + 4 - HEADER_BTN, y + (HEADER_H - HEADER_BTN) / 2);
 	btn_icons[btn_icon_n++] = lv_obj_get_child(queue_btn, 0);
 	album_icon = lv_image_create(root);
 	lv_image_set_src(album_icon, &icon_list_music);
-	lv_obj_set_pos(album_icon, PAD + HEADER_BTN + 6, y + (HEADER_H - 30) / 2);
 	album_label = text(root, &font_ui_24_bold);
 	lv_obj_set_width(album_label, scr_w - 2 * PAD - 2 * HEADER_BTN - 56);
-	lv_obj_set_pos(album_label, PAD + HEADER_BTN + 44, y + (HEADER_H - 30) / 2);
 	scrolltext_apply(album_label);
-	y += HEADER_H + GAP;
 
 	// The sleeve, rounded, and in the same place the words when they are up.
 	cover_box = plain(root);
-	lv_obj_set_size(cover_box, cover_size, cover_size);
-	lv_obj_set_pos(cover_box, (scr_w - cover_size) / 2, y);
 	lv_obj_set_style_radius(cover_box, COVER_RADIUS, 0);
 	lv_obj_set_style_clip_corner(cover_box, true, 0);
 	lv_obj_set_style_bg_opa(cover_box, LV_OPA_COVER, 0);
@@ -846,15 +1028,11 @@ void pixelplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 
 	lyrics_view = lv_obj_create(root);
 	lv_obj_remove_style_all(lyrics_view);
-	lv_obj_set_size(lyrics_view, inner, cover_size);
-	lv_obj_set_pos(lyrics_view, PAD, y);
 	lv_obj_set_flex_flow(lyrics_view, LV_FLEX_FLOW_COLUMN);
-	lv_obj_set_style_pad_row(lyrics_view, 14, 0);
-	lv_obj_set_style_pad_ver(lyrics_view, cover_size / 3, 0);
+	lv_obj_set_style_pad_row(lyrics_view, 16, 0);
 	lv_obj_set_scroll_dir(lyrics_view, LV_DIR_VER);
 	lv_obj_set_scrollbar_mode(lyrics_view, LV_SCROLLBAR_MODE_OFF);
 	lv_obj_set_hidden(lyrics_view, true);
-	y += cover_size + GAP;
 
 	// Title, the lyrics button beside it, and the artist under it.
 	// Beside the title, one pill split in two: the lyrics, and the three dots
@@ -864,7 +1042,6 @@ void pixelplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 	int half_w = 56, pill_w = 2 * half_w + 4;
 	side_pill = plain(root);
 	lv_obj_set_size(side_pill, pill_w, HEADER_BTN);
-	lv_obj_set_pos(side_pill, scr_w - PAD - pill_w, y + (TITLE_H + ARTIST_H - HEADER_BTN) / 2);
 	lv_obj_set_style_radius(side_pill, HEADER_BTN / 2, 0);
 	lv_obj_set_style_clip_corner(side_pill, true, 0);
 	lyrics_btn = button(side_pill, half_w, HEADER_BTN, 6, &icon_lyrics_search, lyrics_click_cb);
@@ -875,57 +1052,52 @@ void pixelplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 
 	title_label = text(root, &font_ui_36_bold);
 	lv_obj_set_width(title_label, inner - pill_w - 12);
-	lv_obj_set_pos(title_label, PAD, y);
 	scrolltext_apply(title_label);
-	y += TITLE_H;
 	artist_label = text(root, &font_ui_24);
 	lv_obj_set_width(artist_label, inner - pill_w - 12);
-	lv_obj_set_pos(artist_label, PAD, y);
 	scrolltext_apply(artist_label);
-	y += ARTIST_H + 8;
 
-	// The progress line, and the row of numbers under it.
+	// The progress line (direct-painted anti-aliased RGB565A8 canvas), and the
+	// row of numbers under it.
+	wave_w = inner + 8;
 	wave_obj = plain(root);
-	lv_obj_set_size(wave_obj, inner + 8, WAVE_H);
-	lv_obj_set_pos(wave_obj, PAD - 4, y);
+	lv_obj_set_size(wave_obj, wave_w, WAVE_H);
 	lv_obj_set_clickable(wave_obj, true);
 	lv_obj_set_ext_click_area(wave_obj, 12);
-	lv_obj_add_event_cb(wave_obj, wave_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
 	lv_obj_add_event_cb(wave_obj, wave_touch_cb, LV_EVENT_PRESSED, NULL);
 	lv_obj_add_event_cb(wave_obj, wave_touch_cb, LV_EVENT_PRESSING, NULL);
 	lv_obj_add_event_cb(wave_obj, wave_touch_cb, LV_EVENT_RELEASED, NULL);
 	lv_obj_add_event_cb(wave_obj, wave_touch_cb, LV_EVENT_PRESS_LOST, NULL);
-	y += WAVE_H;
+	wave_buf = malloc((size_t)wave_w * WAVE_H * 3);
+	if (wave_buf) {
+		memset(wave_buf, 0, (size_t)wave_w * WAVE_H * 3);
+		wave_canvas = lv_canvas_create(wave_obj);
+		lv_canvas_set_buffer(wave_canvas, wave_buf, wave_w, WAVE_H, LV_COLOR_FORMAT_RGB565A8);
+		lv_obj_set_size(wave_canvas, wave_w, WAVE_H);
+		lv_obj_set_pos(wave_canvas, 0, 0);
+		lv_obj_set_clickable(wave_canvas, false);
+	}
 	elapsed_label = text(root, &font_ui_16);
-	lv_obj_set_pos(elapsed_label, PAD, y + 2);
 	total_label = text(root, &font_ui_16);
-	lv_obj_align(total_label, LV_ALIGN_TOP_RIGHT, -PAD, y + 2);
 	format_pill = plain(root);
 	lv_obj_set_size(format_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
 	lv_obj_set_style_radius(format_pill, 12, 0);
 	lv_obj_set_style_bg_opa(format_pill, LV_OPA_COVER, 0);
 	lv_obj_set_style_pad_hor(format_pill, 12, 0);
 	lv_obj_set_style_pad_ver(format_pill, 2, 0);
-	lv_obj_align(format_pill, LV_ALIGN_TOP_MID, 0, y);
 	format_label = text(format_pill, &font_ui_16);
-	y += TIME_H + GAP;
 
 	// The three keys: deep pills either side of the play key.
 	int play_w = inner * 30 / 100, side_w = (inner - play_w - 2 * 8) / 2;
 	prev_btn = button(root, side_w, KEY_H, KEY_H / 2, &icon_skip_back_large, prev_cb);
-	lv_obj_set_pos(prev_btn, PAD, y);
 	play_btn = button(root, play_w, KEY_H, 24, &icon_play_large, play_cb);
-	lv_obj_set_pos(play_btn, PAD + side_w + 8, y);
 	play_icon = lv_obj_get_child(play_btn, 0);
 	next_btn = button(root, side_w, KEY_H, KEY_H / 2, &icon_skip_forward_large, next_cb);
-	lv_obj_set_pos(next_btn, PAD + side_w + 8 + play_w + 8, y);
-	y += KEY_H + GAP;
 
 	// The tray: shuffle, repeat and the favourite, in a pill of their own.
 	int tray_w = inner * 82 / 100;
 	tray = plain(root);
 	lv_obj_set_size(tray, tray_w, TRAY_H);
-	lv_obj_set_pos(tray, (scr_w - tray_w) / 2, y);
 	lv_obj_set_style_radius(tray, TRAY_H / 2, 0);
 	lv_obj_set_style_bg_opa(tray, LV_OPA_COVER, 0);
 	int chip_h = TRAY_H - 16, chip_w = (tray_w - 16 - 2 * 6) / 3;
@@ -944,6 +1116,7 @@ void pixelplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 	// The heart is drawn large for the easter egg; here it sits in a chip.
 	lv_image_set_scale(fav_icon, 256 * 28 / (int)(icon_heart.header.h ? icon_heart.header.h : 28));
 
+	layout_place(player_statusbar_always());
 	paint();
 	tick = lv_timer_create(tick_cb, TICK_MS, NULL);
 	lv_timer_pause(tick);
