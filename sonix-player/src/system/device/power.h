@@ -63,6 +63,10 @@ void power_init(const power_config_t *cfg, lv_display_t *disp);
 // right after the repaint. Both are no-ops on the host build.
 void display_wake_begin(lv_display_t *disp);
 void display_wake_end(lv_display_t *disp);
+// Mirrors the front framebuffer page onto the back page so both pages hold the
+// exact same frame before unblanking (prevents a stale page from flashing if
+// the panel restarts scan-out at yoffset=0 on unblank). No-op on host/fallback.
+void display_sync_pages(lv_display_t *disp);
 
 // Screen rotation: turns the picture (and the touch panel with it) through
 // 180 degrees. Also implemented by main.c, for the same reason -- only the
