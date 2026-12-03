@@ -90,4 +90,12 @@ quickpanel_button_t quickpanel_hidden_at(int position);
 void quickpanel_move_in_use(quickpanel_button_t button, int position);
 void quickpanel_move_hidden(quickpanel_button_t button, int position);
 
+// Pod Control Centre appearance (Liquid Glass layout). Persisted under
+// [quickpanel] pod_style; changes take effect immediately without restart.
+bool quickpanel_pod_style(void);
+void quickpanel_set_pod_style(bool on);
+
+// Drops the borrowed blurred artwork image before player.c frees it.
+void quickpanel_release_backdrop(void);
+
 #endif // QUICKPANEL_H
