@@ -4,6 +4,7 @@
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
@@ -46,6 +47,7 @@ static const struct {
 static lv_obj_t *charge_value, *charge_slider;
 static lv_obj_t *auto_off_switch, *auto_off_value, *auto_off_slider, *auto_off_card;
 static lv_obj_t *led_on_switch, *led_off_switch, *led_off_card;
+static lv_obj_t *led_level_card, *led_level_pill[LED_BRIGHTNESS_COUNT];
 static lv_obj_t *key_lock_switch;
 static lv_obj_t *standby_switch, *standby_value, *standby_slider, *standby_card;
 static lv_obj_t *charge_note;
@@ -124,9 +126,18 @@ void powersettings_apply(void) {
 	// standby option to turn off, and led.c keeps the charge indicator alive
 	// on its own regardless.
 	led_set_enabled(config_get_bool("power", "led_on", true));
+	led_set_brightness((int)config_get_int("power", "led_brightness", LED_BRIGHTNESS_HIGH));
 	led_set_idle_off(config_get_bool("power", "led_off_standby", true));
 
 	input_set_key_lock(config_get_bool("power", "lock_keys_screen_off", false));
+}
+
+// Also on a theme change: the pills' colours are hand-set.
+static void refresh_led_level_pills(void) {
+	int level = led_brightness_clamp((int)config_get_int("power", "led_brightness", LED_BRIGHTNESS_HIGH));
+	for (int i = 0; i < LED_BRIGHTNESS_COUNT; i++) {
+		settingsrow_pill_active(led_level_pill[i], i == level);
+	}
 }
 
 static void refresh_labels(void) {
@@ -162,6 +173,12 @@ static void refresh_labels(void) {
 		lv_obj_add_state(led_off_switch, LV_STATE_DISABLED);
 		lv_obj_set_style_opa(led_off_card, LV_OPA_40, 0);
 	}
+
+	// The brightness greys out with the master switch like the standby option,
+	// but stays tappable: the level also dims the charging red, which the
+	// master switch leaves lit.
+	refresh_led_level_pills();
+	lv_obj_set_style_opa(led_level_card, led_on ? LV_OPA_COVER : LV_OPA_40, 0);
 
 	set_checked(key_lock_switch, config_get_bool("power", "lock_keys_screen_off", false));
 
@@ -225,6 +242,16 @@ static void auto_off_changed_cb(lv_event_t *e) {
 static void led_off_toggled_cb(lv_event_t *e) {
 	(void)e;
 	config_set_bool("power", "led_off_standby", lv_obj_has_state(led_off_switch, LV_STATE_CHECKED));
+	config_save();
+	powersettings_apply();
+	refresh_labels();
+}
+
+static void led_level_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	config_set_int("power", "led_brightness", (int)(intptr_t)lv_event_get_user_data(e));
 	config_save();
 	powersettings_apply();
 	refresh_labels();
@@ -314,6 +341,10 @@ void powersettings_init(gui_config_t *cfg) {
 
 	// The LED master switch, and the standby option that depends on it.
 	settingsrow_toggle(container, "power_led_on", &led_on_switch, led_on_toggled_cb);
+	lv_obj_t *pills = NULL;
+	led_level_card = settingsrow_pills(container, "power_led_brightness", &pills);
+	led_level_pill[LED_BRIGHTNESS_HIGH] = settingsrow_pill(pills, "power_led_brightness_high", LED_BRIGHTNESS_HIGH, led_level_cb);
+	led_level_pill[LED_BRIGHTNESS_LOW] = settingsrow_pill(pills, "power_led_brightness_low", LED_BRIGHTNESS_LOW, led_level_cb);
 	led_off_card = settingsrow_toggle(container, "power_led_off_in_standby", &led_off_switch, led_off_toggled_cb);
 	// No "turn Wi-Fi off in standby" entry: parking the radio is automatic, and
 	// wifi_in_use() in power.c knows on its own when not to turn it off --
@@ -350,4 +381,5 @@ void powersettings_init(gui_config_t *cfg) {
 	// standby option, which lives in led.c rather than power.c.
 	powersettings_apply();
 	refresh_labels();
+	theme_register_refresh(refresh_led_level_pills);
 }

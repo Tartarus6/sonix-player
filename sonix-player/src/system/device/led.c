@@ -1,9 +1,12 @@
 #include "led.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "src/system/core/config.h"
 
 #define PATTERN_NODE "/sys/class/leds/sgm31324-leds/led_pattern"
 #define RED_TRIGGER_NODE "/sys/class/leds/red/trigger"
@@ -12,6 +15,13 @@
 // player writes 50 for every lit state and 0 for off.
 #define BLUE_BRIGHTNESS_NODE "/sys/class/leds/blue/brightness"
 #define BLUE_ON "50"
+
+// The brightness setting (led_set_brightness). On the R3 Pro II each level is a
+// bank of the same patterns registered by leds_sgm31324_add.sh with the LED
+// currents scaled down: pattern N of level L is N + LED_BANK_SIZE * L. On the
+// R1 it is the blue LED's PWM value, the first being the stock 50.
+#define LED_BANK_SIZE 16
+static const char *const BLUE_LEVEL[LED_BRIGHTNESS_COUNT] = {BLUE_ON, "15"};
 
 // Pattern numbers, as registered by leds_sgm31324_add.sh and used by the
 // stock binary (FUN_0047ce00's logical->pattern table). See led.h for the
@@ -53,6 +63,12 @@ static bool have_red_node;
 static bool have_blue_node; // the R1: no pattern node, a red and a blue LED
 
 static int current_pattern = -1;
+static int current_level = -1; // the brightness current_pattern was written at
+static int s_level = LED_BRIGHTNESS_HIGH;
+// Firmware whose driver script registers only the stock 16 patterns refuses a
+// pattern number past them (-EINVAL from led_pattern). The first refusal turns
+// the bank off for good and everything after goes out at stock brightness.
+static bool s_banks_ok = true;
 static int red_trigger_state = -1; // -1 unknown, 0 "none", 1 "breathing"
 
 // The three inputs the pattern is resolved from. The charger wins over
@@ -86,24 +102,68 @@ static void write_str(const char *path, const char *value) {
 	fclose(f);
 }
 
+// Unbuffered, so the driver's answer comes back: a pattern number past the
+// registered table fails the write() itself.
+static bool write_checked(const char *path, const char *value) {
+	int fd = open(path, O_WRONLY);
+	if (fd < 0) {
+		return false;
+	}
+	size_t len = strlen(value);
+	bool ok = write(fd, value, len) == (ssize_t)len;
+	return close(fd) == 0 && ok;
+}
+
+int led_brightness_clamp(int level) {
+	if (level < 0) {
+		return LED_BRIGHTNESS_HIGH;
+	}
+	return level >= LED_BRIGHTNESS_COUNT ? LED_BRIGHTNESS_COUNT - 1 : level;
+}
+
+static int clamp_level(int level) {
+	return led_brightness_clamp(level);
+}
+
+static void write_pattern_node(int pattern, int level) {
+	char buf[16];
+	if (level > 0 && s_banks_ok && pattern != PATTERN_OFF) {
+		snprintf(buf, sizeof(buf), "%d", pattern + (LED_BANK_SIZE * level));
+		if (write_checked(PATTERN_NODE, buf)) {
+			return;
+		}
+		s_banks_ok = false;
+		fprintf(stderr, "led: no brightness banks in the LED driver, stock brightness only\n");
+	}
+	snprintf(buf, sizeof(buf), "%d", pattern);
+	write_str(PATTERN_NODE, buf);
+}
+
+void led_write_pattern_at(int pattern, int level) {
+	write_pattern_node(pattern, clamp_level(level));
+}
+
+const char *led_blue_value(int level) {
+	return BLUE_LEVEL[clamp_level(level)];
+}
+
 // On the R1 the pattern only decides whether the blue LED is lit: off and the
 // charging red leave it dark, every colour of the RGB LED becomes blue. The
 // red is the trigger in apply().
 static void set_pattern(int pattern) {
-	if (pattern == current_pattern) {
+	if (pattern == current_pattern && s_level == current_level) {
 		return;
 	}
 	if (have_pattern_node) {
-		char buf[16];
-		snprintf(buf, sizeof(buf), "%d", pattern);
-		write_str(PATTERN_NODE, buf);
+		write_pattern_node(pattern, s_level);
 	} else if (have_blue_node) {
 		bool blue = pattern != PATTERN_OFF && pattern != PATTERN_CHARGING_RED;
-		write_str(BLUE_BRIGHTNESS_NODE, blue ? BLUE_ON : "0");
+		write_str(BLUE_BRIGHTNESS_NODE, blue ? BLUE_LEVEL[s_level] : "0");
 	} else {
 		return;
 	}
 	current_pattern = pattern;
+	current_level = s_level;
 }
 
 static int rate_pattern(int sample_rate) {
@@ -227,6 +287,9 @@ void led_init(void) {
 			have_red_node ? "ok" : "missing", have_blue_node ? "ok" : "missing");
 
 	s_last_playing = time(NULL); // the power-on colour holds for the first idle window
+	// The saved level straight away, so the power-on colour is not a flash at
+	// stock brightness before the power settings apply theirs.
+	s_level = clamp_level((int)config_get_int("power", "led_brightness", LED_BRIGHTNESS_HIGH));
 
 	// Exactly the stock startup sequence: red trigger released, pattern 1 (blue
 	// on the R1).
@@ -294,6 +357,11 @@ void led_set_bt_receiver(bool active) {
 void led_set_enabled(bool enabled) {
 	s_led_enabled = enabled;
 	apply();
+}
+
+void led_set_brightness(int level) {
+	s_level = clamp_level(level);
+	apply(); // set_pattern rewrites the same colour from the new bank
 }
 
 void led_set_idle_off(bool enabled) {
