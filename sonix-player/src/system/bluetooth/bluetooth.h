@@ -228,6 +228,12 @@ const char *bluetooth_ldac_quality(void);
 unsigned bluetooth_output_generation(void);
 void bluetooth_set_ldac_quality(const char *mode);
 
+// Phone identity for a car head unit versus an ordinary audio device. Changing
+// it restarts the Bluetooth stack and reconnects the last device.
+bool bluetooth_car_mode_get(void);
+bool bluetooth_car_mode_restarting(void);
+void bluetooth_car_mode_set(bool on);
+
 // ---------------------------------------------------------------------------
 // The other direction: a device streaming to this one
 //
