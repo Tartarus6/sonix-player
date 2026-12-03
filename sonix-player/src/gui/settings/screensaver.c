@@ -505,6 +505,7 @@ static void refresh_content(void) {
 static void anim_y_cb(void *obj, int32_t v);
 static void fade_cb(void *obj, int32_t v);
 static bool fading_out;
+static bool sliding_out;
 
 void screensaver_show(void) {
 	if (!saver || !enabled || screensaver_is_visible()) {
@@ -518,6 +519,7 @@ void screensaver_show(void) {
 	lv_anim_delete(saver, anim_y_cb);
 	lv_anim_delete(saver, fade_cb);
 	fading_out = false;
+	sliding_out = false;
 	lv_obj_set_style_opa(saver, LV_OPA_COVER, 0);
 	lv_obj_set_y(saver, 0);
 	if (slider_knob) {
@@ -555,8 +557,6 @@ static void finish_hide(void) {
 
 static void anim_y_cb(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }
 
-static bool sliding_out;
-
 static void slide_done_cb(lv_anim_t *a) {
 	(void)a;
 	if (sliding_out) {
@@ -590,6 +590,18 @@ bool screensaver_prepare(void) {
 	bool waking = power_screen_is_on();
 
 	if (screensaver_is_visible()) {
+		lv_anim_delete(saver, anim_y_cb);
+		lv_anim_delete(saver, fade_cb);
+		fading_out = false;
+		sliding_out = false;
+		lv_obj_set_style_opa(saver, LV_OPA_COVER, 0);
+		lv_obj_set_y(saver, 0);
+		if (slider_knob) {
+			lv_anim_delete(slider_knob, anim_knob_x_cb);
+			lv_obj_set_x(slider_knob, SLIDER_PAD);
+		}
+		slider_tracking = false;
+		lv_obj_move_foreground(saver);
 		collect_next();
 		if (waking) {
 			promote_next();
