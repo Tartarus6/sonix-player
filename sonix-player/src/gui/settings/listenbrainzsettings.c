@@ -1,7 +1,11 @@
 #include "listenbrainzsettings.h"
 
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/confirm.h"
@@ -12,6 +16,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
 #include "src/system/core/lang.h"
+#include "src/system/device/system.h"
 #include "src/system/listenbrainz/listenbrainz.h"
 #include "src/system/net/wifi.h"
 
@@ -30,6 +35,7 @@ static keyboard_t *login_keyboard;
 
 static unsigned seen_login_serial;
 static bool waiting_for_login;
+static const char *sd_root_path;
 
 lv_obj_t *listenbrainzsettings_screen(void) { return page_screen; }
 
@@ -158,6 +164,18 @@ static void field_focus_cb(lv_event_t *e) {
 	keyboard_show_caret(token_field, true);
 }
 
+static void login_unloaded_cb(lv_event_t *e) {
+	(void)e;
+	listenbrainz_status_t st;
+	listenbrainz_get_status(&st);
+	if (st.user[0] || st.state == LISTENBRAINZ_STATE_SIGNING_IN || waiting_for_login) {
+		return;
+	}
+	if (st.enabled) {
+		listenbrainz_set_enabled(false);
+	}
+}
+
 static void login_accept_cb(lv_event_t *e) {
 	(void)e;
 	const char *tok = lv_textarea_get_text(token_field);
@@ -206,6 +224,79 @@ static lv_obj_t *make_field(lv_obj_t *parent, gui_config_t *cfg, const char *pla
 	return field;
 }
 
+static void read_sd_cb(lv_event_t *e) {
+	(void)e;
+	const char *root = sd_root_path;
+	if (!root || !root[0]) {
+#ifndef HOST_BUILD
+		if (!storage_sd_ready()) {
+			toast_error("listenbrainz_sd_unavailable");
+			return;
+		}
+#endif
+		root = storage_sd_root();
+	}
+#ifndef HOST_BUILD
+	else if (!storage_sd_ready()) {
+		toast_error("listenbrainz_sd_unavailable");
+		return;
+	}
+#endif
+	if (!root || !root[0]) {
+		toast_error("listenbrainz_sd_unavailable");
+		return;
+	}
+
+	char path[PATH_MAX];
+	int n = snprintf(path, sizeof(path), "%s/listenbrainz.txt", root);
+	if (n < 0 || (size_t)n >= sizeof(path)) {
+		toast_error("listenbrainz_token_file_invalid");
+		return;
+	}
+
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		toast_error("listenbrainz_token_file_missing");
+		return;
+	}
+
+	char buf[512];
+	size_t len = fread(buf, 1, sizeof(buf) - 1, f);
+	bool read_err = ferror(f) != 0;
+	fclose(f);
+	if (read_err) {
+		toast_error("listenbrainz_token_file_invalid");
+		return;
+	}
+	buf[len] = '\0';
+
+	char *tok = buf;
+	while (*tok && isspace((unsigned char)*tok)) {
+		tok++;
+	}
+	size_t tlen = strlen(tok);
+	while (tlen > 0 && isspace((unsigned char)tok[tlen - 1])) {
+		tok[--tlen] = '\0';
+	}
+
+	if (tlen == 0 || tlen >= 512) {
+		toast_error("listenbrainz_token_file_invalid");
+		return;
+	}
+
+	lv_textarea_set_text(token_field, tok);
+	keyboard_set_field(login_keyboard, token_field);
+	lv_obj_add_state(token_field, LV_STATE_FOCUSED);
+	keyboard_show_caret(token_field, true);
+
+	if (unlink(path) == 0) {
+		toast_success("listenbrainz_token_imported");
+	} else {
+		fprintf(stderr, "listenbrainz: imported token from %s but could not delete it: %s\n", path, strerror(errno));
+		toast_error("listenbrainz_token_file_delete_failed");
+	}
+}
+
 static void build_login(gui_config_t *cfg) {
 	login_screen = lv_obj_create(NULL);
 	lv_obj_add_style(login_screen, &theme_style_screen, 0);
@@ -220,10 +311,26 @@ static void build_login(gui_config_t *cfg) {
 	lv_obj_set_width(note, cfg->screen_width - 2 * cfg->padding);
 	lv_obj_align(note, LV_ALIGN_TOP_LEFT, cfg->padding, top + 78);
 	lv_obj_add_style(note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(note, &font_ui_18, 0);
+	lv_obj_set_style_text_font(note, &font_ui_22, 0);
 	lv_label_set_text(note, tr("listenbrainz_login_note"));
 
+	lv_obj_t *read_sd_btn = lv_btn_create(login_screen);
+	lv_obj_set_size(read_sd_btn, cfg->screen_width - 2 * cfg->padding, 52);
+	lv_obj_align_to(read_sd_btn, note, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 12);
+	lv_obj_add_style(read_sd_btn, &theme_style_switch, 0);
+	lv_obj_set_style_radius(read_sd_btn, 12, 0);
+	lv_obj_set_style_border_width(read_sd_btn, 0, 0);
+	lv_obj_set_style_shadow_width(read_sd_btn, 0, 0);
+	lv_obj_add_event_cb(read_sd_btn, read_sd_cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_t *read_sd_label = lv_label_create(read_sd_btn);
+	lv_label_set_text(read_sd_label, tr("listenbrainz_read_from_sd"));
+	lv_obj_add_style(read_sd_label, &theme_style_text, 0);
+	lv_obj_set_style_text_font(read_sd_label, &font_ui_22, 0);
+	lv_obj_center(read_sd_label);
+
 	login_keyboard = keyboard_create(login_screen, cfg->screen_width, 316, token_field, NULL, "ok", login_accept_cb, NULL);
+	lv_obj_add_event_cb(login_screen, login_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(login_screen);
 }
 
@@ -264,6 +371,7 @@ static void tick_cb(lv_timer_t *t) {
 }
 
 void listenbrainzsettings_init(gui_config_t *cfg) {
+	sd_root_path = cfg ? cfg->sd_root_path : NULL;
 	build_page(cfg);
 	build_login(cfg);
 
