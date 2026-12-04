@@ -1,4 +1,5 @@
 #include "library.h"
+#include "listmatch.h"
 
 #include "src/system/library/audiobookdb.h"
 #include "src/system/playback/playlist.h"
@@ -2914,6 +2915,11 @@ static const char *name_column(library_list_t kind) {
 
 library_index_t *library_index_open(library_list_t kind, library_filter_t filter, const char *value,
 									library_order_t order, bool desc) {
+	return library_index_open_filtered(kind, filter, value, NULL, order, desc);
+}
+
+library_index_t *library_index_open_filtered(library_list_t kind, library_filter_t filter, const char *value,
+											 const char *query, library_order_t order, bool desc) {
 	struct library_index *ix = calloc(1, sizeof(*ix));
 	if (!ix) {
 		return NULL;
@@ -8038,7 +8044,7 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 	}
 
 	char like[2 * 256 + 3];
-	if (!search_pattern(query, like, sizeof(like))) {
+	if (!listmatch_build_step1_like(query, like, sizeof(like))) {
 		return 0;
 	}
 

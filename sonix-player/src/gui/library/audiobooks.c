@@ -16,6 +16,7 @@
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/listfilter.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/system/core/config.h"
@@ -275,7 +276,8 @@ static int row_width;
 static list_id_t books_list = LIST_LIBRARY;
 static char books_value[256];
 static char np_book[512]; // the book playing now, for the mark
-
+static listfilter_t books_filter;
+static char books_filter_query[256] = {0};
 static int row_slot(const row_t *row) { return COVERLOADER_AUDIOBOOKS_BASE + (int)(row - rows); }
 
 static bool row_at(int index, const char **name_out, const char **path_out);
@@ -299,7 +301,7 @@ static audiobookdb_index_t *books_index_open(void) {
 	audiobook_order_t order;
 	bool desc;
 	sort_to_order(list_sort(books_list), &order, &desc);
-	return audiobookdb_index_open(books_kind(), books_value, order, desc);
+	return audiobookdb_index_open_ex(books_kind(), books_value, books_filter_query[0] ? books_filter_query : NULL, order, desc);
 }
 
 static void row_show_glyph(row_t *row) {
@@ -507,6 +509,31 @@ static void window_update(void) {
 	}
 
 	thumbs_update();
+}
+
+static void books_reload(void) {
+	if (book_index) {
+		audiobookdb_index_close(book_index);
+		book_index = NULL;
+	}
+	book_index = books_index_open();
+	entry_count = audiobookdb_index_count(book_index);
+	window_first = -1;
+	window_count = 0;
+	for (int i = 0; i < ROW_POOL; i++) {
+		row_drop_thumb(&rows[i]);
+		rows[i].index = -2;
+	}
+	lv_obj_set_height(book_body, entry_count > 0 ? entry_count * ROW_PITCH : 1);
+	show_empty(empty_label, entry_count);
+	if (book_list) lv_obj_scroll_to_y(book_list, 0, LV_ANIM_OFF);
+	window_update();
+}
+
+static void books_filter_changed_cb(const char *query, void *user) {
+	(void)user;
+	snprintf(books_filter_query, sizeof(books_filter_query), "%s", query ? query : "");
+	books_reload();
 }
 
 static void books_scroll_cb(lv_event_t *e) {
@@ -745,6 +772,20 @@ static void build_books_page(gui_config_t *cfg) {
 	row_width = cfg->screen_width - 2 * cfg->padding;
 	book_list = make_viewport(books_screen, cfg, &book_body, &empty_label, row_width, books_scroll_cb);
 
+	// Filter
+	{
+		int ct = settingsrow_content_top(cfg);
+		listfilter_create(&books_filter, books_screen, row_width, 48);
+		lv_obj_align(books_filter.container, LV_ALIGN_TOP_LEFT, cfg->padding, ct + 4);
+		books_filter.on_change = books_filter_changed_cb;
+		books_filter.user = NULL;
+		books_filter_query[0] = 0;
+		// move list down
+		lv_obj_set_y(book_list, ct + 56);
+		lv_obj_set_height(book_list, cfg->screen_height - (ct + 56));
+		lv_obj_align(empty_label, LV_ALIGN_TOP_MID, 0, 90 + 56);
+	}
+
 	for (int i = 0; i < ROW_POOL; i++) {
 		row_t *row = &rows[i];
 
@@ -837,6 +878,8 @@ static name_row_t name_rows[ROW_POOL];
 static name_entry_t *names;
 static int name_count;
 static int name_capacity;
+static listfilter_t names_filter;
+static char names_filter_query[256] = {0};
 static list_id_t names_kind = LIST_AUTHORS;
 
 static void names_clear(void) {
@@ -846,8 +889,35 @@ static void names_clear(void) {
 	name_count = 0;
 }
 
+static bool name_matches_simple(const char *name) {
+	if (!names_filter_query[0]) return true;
+	char nbuf[256], qbuf[256];
+	snprintf(nbuf, sizeof(nbuf), "%s", name ? name : "");
+	snprintf(qbuf, sizeof(qbuf), "%s", names_filter_query);
+	for (char *p = nbuf; *p; p++) { if (*p >= 'A' && *p <= 'Z') *p += 32; }
+	for (char *p = qbuf; *p; p++) { if (*p >= 'A' && *p <= 'Z') *p += 32; }
+	char *q = qbuf;
+	char *nbufp = nbuf;
+	while (*q) {
+		while (*q == ' ') q++;
+		if (!*q) break;
+		char *qe = q;
+		while (*qe && *qe != ' ') qe++;
+		size_t tlen = (size_t)(qe - q);
+		char tmp = *qe;
+		*qe = '\0';
+		char *found = strstr(nbufp, q);
+		*qe = tmp;
+		if (!found) return false;
+		nbufp = found + tlen;
+		q = qe;
+	}
+	return true;
+}
+
 static bool names_add_cb(const char *name, int books, void *user) {
 	(void)user;
+	if (!name_matches_simple(name)) return true; // skip but continue iteration
 	if (name_count == name_capacity) {
 		int grown = name_capacity ? name_capacity * 2 : 64;
 		name_entry_t *bigger = realloc(names, (size_t)grown * sizeof(*bigger));
@@ -930,6 +1000,8 @@ static void reload_names(void) {
 static void names_open(list_id_t kind) {
 	names_kind = kind;
 	lv_label_set_text(names_title, tr(kind == LIST_SERIES ? "audiobook_series" : "audiobook_authors"));
+	names_filter_query[0] = 0;
+	listfilter_set(&names_filter, "");
 	reload_names();
 	switch_screen(names_screen);
 }
@@ -954,6 +1026,12 @@ static void name_clicked_cb(lv_event_t *e) {
 	}
 }
 
+static void names_filter_changed_cb(const char *query, void *user) {
+	(void)user;
+	snprintf(names_filter_query, sizeof(names_filter_query), "%s", query ? query : "");
+	reload_names();
+}
+
 static void names_sort_cb(lv_event_t *e) { sort_menu_show(lv_event_get_current_target(e), names_kind, reload_names); }
 
 static void names_loaded_cb(lv_event_t *e) {
@@ -970,6 +1048,18 @@ static void build_names_page(gui_config_t *cfg) {
 
 	int width = cfg->screen_width - 2 * cfg->padding;
 	names_list = make_viewport(names_screen, cfg, &names_body, &names_empty, width, names_scroll_cb);
+
+	{
+		int ct = settingsrow_content_top(cfg);
+		listfilter_create(&names_filter, names_screen, width, 48);
+		lv_obj_align(names_filter.container, LV_ALIGN_TOP_LEFT, cfg->padding, ct + 4);
+		names_filter.on_change = names_filter_changed_cb;
+		names_filter.user = NULL;
+		names_filter_query[0] = 0;
+		lv_obj_set_y(names_list, ct + 56);
+		lv_obj_set_height(names_list, cfg->screen_height - (ct + 56));
+		lv_obj_align(names_empty, LV_ALIGN_TOP_MID, 0, 90 + 56);
+	}
 
 	for (int i = 0; i < ROW_POOL; i++) {
 		name_row_t *row = &name_rows[i];
