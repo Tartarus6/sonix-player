@@ -19,6 +19,7 @@
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
+#include "src/gui/streaming/podcastplaylist.h"
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
 #include "src/system/library/playlists.h"
@@ -44,6 +45,9 @@ static lv_obj_t *list;
 static lv_obj_t *empty_label;
 static lv_obj_t *title_label;
 
+// Which playlist scope this page is managing/showing.
+static playlistpage_scope_t current_scope = PLAYLISTPAGE_SCOPE_MUSIC;
+
 // Picker mode: the track waiting for a playlist to be chosen.
 static bool picking;
 static char pending_track[512];
@@ -62,6 +66,18 @@ static long pending_tidal_id;
 // paths waiting for a playlist, owned by this page. Always local files.
 static char **pending_many;
 static int pending_many_count;
+
+// Picker mode for one podcast episode (metadata, not a local file path).
+static bool picking_podcast;
+static podcast_episode_t pending_episode;
+static char pending_feed_title[256];
+static char pending_feed_url[1024];
+static char pending_feed_image[1024];
+static char pending_local_path[512];
+
+static library_playlist_kind_t scope_kind(void) {
+	return current_scope == PLAYLISTPAGE_SCOPE_PODCAST ? LIBRARY_PLAYLIST_KIND_PODCAST : LIBRARY_PLAYLIST_KIND_MUSIC;
+}
 
 static void pending_many_free(void) {
 	for (int i = 0; i < pending_many_count; i++) {
@@ -298,6 +314,11 @@ static void open_playlist(const char *name) {
 		return;
 	}
 
+	if (current_scope == PLAYLISTPAGE_SCOPE_PODCAST) {
+		podcastplaylist_open(name);
+		return;
+	}
+
 	medialist_open(name, LIBRARY_LIST_PLAYLIST, LIBRARY_FILTER_NONE, name);
 }
 
@@ -313,6 +334,18 @@ static void row_clicked_cb(lv_event_t *e) {
 
 	if (!picking) {
 		open_playlist(name);
+		return;
+	}
+
+	if (picking_podcast) {
+		if (playlists_add_podcast_episode(name, &pending_episode, pending_feed_title, pending_feed_url,
+		                                  pending_feed_image,
+		                                  pending_local_path[0] ? pending_local_path : NULL)) {
+			toast_success("playlist_track_added");
+			back_btn_cb(NULL); // straight back to where the episode was tapped
+		} else {
+			gui_notify_popup("playlist_cannot_add_the_track");
+		}
 		return;
 	}
 
@@ -649,6 +682,7 @@ typedef struct {
 	playlists_candidate_t items[IMPORT_MAX_CANDIDATES];
 	int count;
 	uint32_t generation;
+	library_playlist_kind_t target_kind;
 } import_job_t;
 
 // One playlist's outcome. The worker only counts; the words are put together
@@ -795,7 +829,7 @@ static void *import_worker(void *arg) {
 		// new version of that playlist, every track it no longer lists gone
 		// with the old one -- also when an earlier file in this same import
 		// has just taken the name.
-		entry->imported = playlists_import(job->items[i].path, true, &entry->got);
+		entry->imported = playlists_import_kind(job->items[i].path, true, job->target_kind, &entry->got);
 		if (!entry->imported) {
 			memset(&entry->got, 0, sizeof(entry->got));
 			snprintf(entry->got.name, sizeof(entry->got.name), "%s", job->items[i].name);
@@ -860,6 +894,7 @@ static bool import_start(void) {
 		return false;
 	}
 	job->generation = import_generation;
+	job->target_kind = scope_kind();
 
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, import_worker, job) != 0) {
@@ -1154,12 +1189,22 @@ static void name_accept_cb(lv_event_t *e) {
 		return;
 	}
 
-	if (!playlists_create(name)) {
+	if (!playlists_create_kind(name, scope_kind())) {
 		gui_notify_popup("playlist_cannot_create_the_playlist");
 		return;
 	}
 
 	name_layer_hide();
+
+	if (picking && picking_podcast) {
+		if (playlists_add_podcast_episode(name, &pending_episode, pending_feed_title, pending_feed_url,
+		                                  pending_feed_image, NULL)) {
+			toast_success("playlist_track_added");
+			back_btn_cb(NULL); // straight back to where the episode was tapped
+			return;
+		}
+		gui_notify_popup("playlist_cannot_add_the_track");
+	}
 
 	if (picking && pending_many_count > 0) {
 		batch_start(name);
@@ -1273,7 +1318,7 @@ static void rebuild_rows(void) {
 			tidalsync_playlists_refresh(tidal_playlists_changed);
 		}
 	} else {
-		playlists_for_each(collect_row_cb, &count);
+		playlists_for_each_kind(scope_kind(), collect_row_cb, &count);
 	}
 
 	if (count == 0) {
@@ -1283,12 +1328,25 @@ static void rebuild_rows(void) {
 	}
 }
 
-void playlistpage_open(void) {
-	picking = false;
+static void clear_pending(void) {
 	pending_track[0] = '\0';
 	pending_many_free();
 	pending_qobuz_id = 0;
 	pending_tidal_id = 0;
+	picking_podcast = false;
+	memset(&pending_episode, 0, sizeof(pending_episode));
+	pending_feed_title[0] = '\0';
+	pending_feed_url[0] = '\0';
+	pending_feed_image[0] = '\0';
+	pending_local_path[0] = '\0';
+}
+
+void playlistpage_open(void) { playlistpage_open_scope(PLAYLISTPAGE_SCOPE_MUSIC); }
+
+void playlistpage_open_scope(playlistpage_scope_t scope) {
+	current_scope = scope;
+	picking = false;
+	clear_pending();
 	lv_label_set_text(title_label, tr("playlists"));
 	name_layer_hide();
 	import_layer_hide();
@@ -1298,11 +1356,21 @@ void playlistpage_open(void) {
 }
 
 void playlistpage_add_track(const char *track_path) {
+	playlistpage_add_track_scope(track_path, PLAYLISTPAGE_SCOPE_MUSIC);
+}
+
+void playlistpage_add_track_scope(const char *track_path, playlistpage_scope_t scope) {
 	if (!track_path || !track_path[0]) {
 		return;
 	}
+	if (scope == PLAYLISTPAGE_SCOPE_PODCAST) {
+		// Podcast playlists take episode metadata, not local track paths.
+		gui_notify_popup("not_implemented");
+		return;
+	}
+	current_scope = scope;
 	picking = true;
-	pending_many_free();
+	clear_pending();
 	snprintf(pending_track, sizeof(pending_track), "%s", track_path);
 	pending_qobuz_id = qobuzcache_track_id(track_path);
 	pending_tidal_id = tidalcache_track_id(track_path);
@@ -1323,10 +1391,11 @@ void playlistpage_add_track(const char *track_path) {
 }
 
 void playlistpage_add_tracks(const char *const *paths, int count) {
-	pending_many_free();
+	clear_pending();
 	if (!paths || count <= 0) {
 		return;
 	}
+	current_scope = PLAYLISTPAGE_SCOPE_MUSIC;
 	pending_many = malloc((size_t)count * sizeof(*pending_many));
 	if (!pending_many) {
 		return;
@@ -1341,12 +1410,33 @@ void playlistpage_add_tracks(const char *const *paths, int count) {
 	}
 
 	picking = true;
-	pending_track[0] = '\0';
-	pending_qobuz_id = 0;
-	pending_tidal_id = 0;
 	lv_label_set_text(title_label, tr("playlist_add_to_playlist_2"));
 	name_layer_hide();
 	import_layer_hide();
+	lv_obj_set_hidden(import_btn, true);
+	rebuild_rows();
+	switch_screen(playlistpage_screen);
+}
+
+void playlistpage_add_podcast_episode(const podcast_episode_t *ep, const char *feed_title,
+                                      const char *feed_url, const char *feed_image,
+                                      const char *local_path) {
+	if (!ep) {
+		return;
+	}
+	current_scope = PLAYLISTPAGE_SCOPE_PODCAST;
+	picking = true;
+	clear_pending();
+	picking_podcast = true;
+	pending_episode = *ep;
+	snprintf(pending_feed_title, sizeof(pending_feed_title), "%s", feed_title ? feed_title : "");
+	snprintf(pending_feed_url, sizeof(pending_feed_url), "%s", feed_url ? feed_url : "");
+	snprintf(pending_feed_image, sizeof(pending_feed_image), "%s", feed_image ? feed_image : "");
+	snprintf(pending_local_path, sizeof(pending_local_path), "%s", local_path ? local_path : "");
+	lv_label_set_text(title_label, tr("playlist_add_to_playlist_2"));
+	name_layer_hide();
+	import_layer_hide();
+	// Import is for playlist files, not episode picking.
 	lv_obj_set_hidden(import_btn, true);
 	rebuild_rows();
 	switch_screen(playlistpage_screen);

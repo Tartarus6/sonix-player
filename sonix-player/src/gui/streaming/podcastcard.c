@@ -26,6 +26,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
 #include "src/gui/streaming/podcastpage.h"
+#include "src/gui/library/playlistpage.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
@@ -35,6 +36,7 @@
 #include "src/system/streaming/podcast.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastdl.h"
+#include "src/system/streaming/podcaststate.h"
 #include "src/system/streaming/podcastsubs.h"
 
 #define CARD_MAX_EPISODES 400
@@ -1486,6 +1488,94 @@ static void delete_cb(void *user) {
 	confirm_show("podcast_delete_from_card", e->title, "delete", delete_confirmed, NULL);
 }
 
+static void add_to_playlist_cb(void *user) {
+	(void)user;
+	episode_t *e = menu_episode();
+	if (!e) {
+		return;
+	}
+	page_t *p = menu_page;
+
+	if (p->feed) {
+		const podcast_episode_t *item = podcastpage_feed_episode(e->item);
+		if (!item) {
+			gui_notify_popup("playlist_cannot_add_the_track");
+			return;
+		}
+		playlistpage_add_podcast_episode(item, open_feed.title, open_feed.url, open_feed.image, NULL);
+		return;
+	}
+
+	podcast_episode_t ep;
+	memset(&ep, 0, sizeof(ep));
+
+	podcaststate_t st;
+	if (podcaststate_get(e->path, &st)) {
+		ep.id = st.episode_id;
+		ep.feed_id = st.feed_id;
+		snprintf(ep.title, sizeof(ep.title), "%s", st.title);
+		snprintf(ep.feed_title, sizeof(ep.feed_title), "%s", st.show);
+		snprintf(ep.image, sizeof(ep.image), "%s", st.image);
+	}
+
+	char buf[PODCAST_URL_MAX];
+	if (ep.id <= 0) {
+		ep.id = podcastcache_episode_id(e->path);
+	}
+	if (ep.feed_id <= 0) {
+		long long fid = 0;
+		if (podcastcache_feed_id(e->path, &fid)) {
+			ep.feed_id = fid;
+		}
+	}
+	if (ep.title[0] == '\0') {
+		podcastcache_tag(e->path, "title", ep.title, sizeof(ep.title));
+	}
+	if (ep.feed_title[0] == '\0') {
+		podcastcache_tag(e->path, "feed_title", ep.feed_title, sizeof(ep.feed_title));
+	}
+	if (ep.feed_title[0] == '\0') {
+		podcastcache_tag(e->path, "show", ep.feed_title, sizeof(ep.feed_title));
+	}
+	if (ep.image[0] == '\0') {
+		podcastcache_tag(e->path, "image", ep.image, sizeof(ep.image));
+	}
+	if (podcastcache_tag(e->path, "enclosure", buf, sizeof(buf))) {
+		snprintf(ep.enclosure, sizeof(ep.enclosure), "%s", buf);
+	}
+	if (podcastcache_tag(e->path, "mime", ep.mime, sizeof(ep.mime))) {
+		/* mime read directly */
+	}
+	if (podcastcache_tag(e->path, "published", buf, sizeof(buf))) {
+		ep.published = (long)strtol(buf, NULL, 10);
+	}
+	if (podcastcache_tag(e->path, "duration_secs", buf, sizeof(buf))) {
+		ep.duration_secs = (int)strtol(buf, NULL, 10);
+	}
+	if (ep.title[0] == '\0') {
+		pthread_mutex_lock(&titles_lock);
+		snprintf(ep.title, sizeof(ep.title), "%s", episode_title(p, e));
+		pthread_mutex_unlock(&titles_lock);
+	}
+
+	/* D3/D7: require podcast metadata; never silently add to music-scope playlist.
+	 * A local podcast file from the card view is still a podcast entry even when
+	 * podcaststate/sidecar metadata is missing. */
+	if (ep.id <= 0 && ep.feed_id <= 0 && ep.enclosure[0] == '\0' && (!e->path || !e->path[0])) {
+		toast_error(tr("playlist_cannot_add_the_track"));
+		return;
+	}
+
+	char feed_title[256] = "";
+	char feed_url[1024] = "";
+	char feed_image[1024] = "";
+	snprintf(feed_title, sizeof(feed_title), "%s", ep.feed_title);
+	snprintf(feed_image, sizeof(feed_image), "%s", ep.image);
+	podcastcache_tag(e->path, "feed_url", feed_url, sizeof(feed_url));
+
+	playlistpage_add_podcast_episode(&ep, feed_title, feed_url, feed_image, e->path);
+}
+
 static void open_menu(page_t *p, lv_obj_t *anchor, int index) {
 	menu_page = p;
 	p->menu_shown = index;
@@ -1498,25 +1588,29 @@ static void open_menu(page_t *p, lv_obj_t *anchor, int index) {
 	static const popover_item_t CARD_UNHEARD[] = {
 		{"podcast_mark_heard", mark_cb, (void *)1},
 		{"podcast_play_next", play_next_cb, NULL},
+		{"add_to_playlist", add_to_playlist_cb, NULL},
 		{"podcast_delete_from_card_short", delete_cb, NULL},
 	};
 	static const popover_item_t CARD_HEARD[] = {
 		{"podcast_mark_unheard", mark_cb, NULL},
 		{"podcast_play_next", play_next_cb, NULL},
+		{"add_to_playlist", add_to_playlist_cb, NULL},
 		{"podcast_delete_from_card_short", delete_cb, NULL},
 	};
 	static const popover_item_t FEED_UNHEARD[] = {
 		{"podcast_mark_heard", mark_cb, (void *)1},
 		{"podcast_play_next", play_next_cb, NULL},
+		{"add_to_playlist", add_to_playlist_cb, NULL},
 		{"podcast_download", download_cb, NULL},
 	};
 	static const popover_item_t FEED_HEARD[] = {
 		{"podcast_mark_unheard", mark_cb, NULL},
 		{"podcast_play_next", play_next_cb, NULL},
+		{"add_to_playlist", add_to_playlist_cb, NULL},
 		{"podcast_download", download_cb, NULL},
 	};
 	const popover_item_t *items = p->feed ? (e->played ? FEED_HEARD : FEED_UNHEARD) : (e->played ? CARD_HEARD : CARD_UNHEARD);
-	popover_show(anchor, items, 3);
+	popover_show(anchor, items, 4);
 }
 
 static void row_menu_cb(lv_event_t *e) {
