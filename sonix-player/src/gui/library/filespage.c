@@ -272,7 +272,7 @@ static int entry_cmp(const void *a, const void *b) {
 	if (x->dir != y->dir) {
 		return x->dir ? -1 : 1;
 	}
-	return strcasecmp(x->name, y->name);
+	return library_natural_compare(x->name, y->name);
 }
 
 static void read_folder(void) {

@@ -732,6 +732,87 @@ int library_collate_listorder(void *unused, int len_a, const void *a, int len_b,
 	}
 }
 
+static int roman_value_char(char c) {
+	switch (c) {
+	case 'I': return 1;
+	case 'V': return 5;
+	case 'X': return 10;
+	case 'L': return 50;
+	case 'C': return 100;
+	case 'D': return 500;
+	case 'M': return 1000;
+	default: return 0;
+	}
+}
+
+static int roman_parse(const char *s, int len) {
+	// Conservative: uppercase I,V,X,L,C,D,M only.
+	if (len <= 0 || len > 15) {
+		return 0;
+	}
+	for (int i = 0; i < len; i++) {
+		if (roman_value_char(s[i]) == 0) {
+			return 0;
+		}
+	}
+	int total = 0;
+	for (int i = 0; i < len; i++) {
+		int v = roman_value_char(s[i]);
+		int next = (i + 1 < len) ? roman_value_char(s[i + 1]) : 0;
+		if (next > v) {
+			total -= v;
+		} else {
+			total += v;
+		}
+	}
+	if (total <= 0 || total > 3999) {
+		return 0;
+	}
+	// Validate by round-trip to reject non-canonical tokens like IIV, VX, IIII.
+	static const struct { int v; const char *s; } tab[] = {
+		{1000,"M"},{900,"CM"},{500,"D"},{400,"CD"},{100,"C"},{90,"XC"},
+		{50,"L"},{40,"XL"},{10,"X"},{9,"IX"},{5,"V"},{4,"IV"},{1,"I"}
+	};
+	char buf[20];
+	int n = 0;
+	int rem = total;
+	for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
+		while (rem >= tab[i].v) {
+			size_t sl = strlen(tab[i].s);
+			if (n + (int)sl >= (int)sizeof(buf)) return 0;
+			memcpy(buf + n, tab[i].s, sl);
+			n += (int)sl;
+			rem -= tab[i].v;
+		}
+	}
+	if (n != len || memcmp(buf, s, (size_t)len) != 0) {
+		return 0;
+	}
+	return total;
+}
+
+static bool roman_token_at(const char *text, int length, int pos, int token_len) {
+	// Token boundaries: not a letter/digit on either side.
+	if (pos > 0) {
+		unsigned char before = (unsigned char)text[pos - 1];
+		if (isalnum(before)) {
+			return false;
+		}
+	}
+	int end = pos + token_len;
+	if (end < length) {
+		unsigned char after = (unsigned char)text[end];
+		if (isalnum(after)) {
+			return false;
+		}
+		// Avoid "X-Files" / "V-shaped" style false positives.
+		if ((after == '-' || after == '\'') && end + 1 < length && isalpha((unsigned char)text[end + 1])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // The collation's order, written down as bytes.
 //
 // library_collate_listorder() above compares two things, in order: the script
@@ -769,7 +850,69 @@ void library_sort_key(const char *text, char *out, size_t out_size) {
 	size_t at = 0;
 	out[at++] = (char)('0' + (int)sort_group_of(first));
 
-	for (;;) {
+	while (pos < length) {
+		unsigned char ch = (unsigned char)text[pos];
+		if (ch >= '0' && ch <= '9') {
+			// A digit run, compared by numeric value: "2" before "10".
+			// Encode as two-digit significant length + significant digits, then
+			// two digits of leading-zero count as a stable tie-breaker, so
+			// byte order matches numeric order (01"2"00 < 02"10"00) and
+			// "1" < "01" < "001" deterministically.
+			int start = pos;
+			while (pos < length && (unsigned char)text[pos] >= '0' && (unsigned char)text[pos] <= '9') {
+				pos++;
+			}
+			int sig = start;
+			while (sig < pos - 1 && text[sig] == '0') {
+				sig++;
+			}
+			int lead = sig - start;
+			if (lead > 99) {
+				lead = 99;
+			}
+			int sig_len = pos - sig;
+			if (sig_len > 20) {
+				sig_len = 20;
+			}
+			if (at + 4 + (size_t)sig_len >= out_size) {
+				break;
+			}
+			out[at++] = (char)('0' + (sig_len / 10));
+			out[at++] = (char)('0' + (sig_len % 10));
+			for (int i = 0; i < sig_len; i++) {
+				out[at++] = text[sig + i];
+			}
+			out[at++] = (char)('0' + (lead / 10));
+			out[at++] = (char)('0' + (lead % 10));
+			continue;
+		}
+
+		// Conservative roman numeral: uppercase token, valid canonical form,
+		// and not adjacent to letters/digits (avoids "X-Files"/"IAm").
+		if (roman_value_char((char)ch) != 0) {
+			int end = pos;
+			while (end < length && roman_value_char(text[end]) != 0) {
+				end++;
+			}
+			int tok_len = end - pos;
+			int rv = (roman_token_at(text, length, pos, tok_len) ? roman_parse(text + pos, tok_len) : 0);
+			if (rv > 0) {
+				char num[16];
+				int n = snprintf(num, sizeof(num), "%d", rv);
+				if (n > 0 && n < 20 && at + 4 + (size_t)n < out_size) {
+					out[at++] = (char)('0' + (n / 10));
+					out[at++] = (char)('0' + (n % 10));
+					for (int i = 0; i < n; i++) {
+						out[at++] = num[i];
+					}
+					out[at++] = '0';
+					out[at++] = '0';
+					pos = end;
+					continue;
+				}
+			}
+		}
+
 		uint32_t code = utf8_next(text, length, &pos);
 		if (code == 0) {
 			break;
@@ -789,6 +932,95 @@ void library_sort_key(const char *text, char *out, size_t out_size) {
 	}
 
 	out[at] = '\0';
+}
+
+int library_natural_compare(const char *a, const char *b) {
+	if (!a) {
+		a = "";
+	}
+	if (!b) {
+		b = "";
+	}
+	const char *a0 = a;
+	const char *b0 = b;
+	while (*a && *b) {
+		if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+			const char *za = a;
+			const char *zb = b;
+			while (*a == '0') {
+				a++;
+			}
+			while (*b == '0') {
+				b++;
+			}
+			size_t la = 0;
+			size_t lb = 0;
+			while (isdigit((unsigned char)a[la])) {
+				la++;
+			}
+			while (isdigit((unsigned char)b[lb])) {
+				lb++;
+			}
+			if (la != lb) {
+				return la < lb ? -1 : 1;
+			}
+			int c = strncmp(a, b, la);
+			if (c) {
+				return c;
+			}
+			// Same numeric value: fewer leading zeros first (deterministic).
+			size_t lead_a = (size_t)(a - za);
+			size_t lead_b = (size_t)(b - zb);
+			if (lead_a != lead_b) {
+				return lead_a < lead_b ? -1 : 1;
+			}
+			a += la;
+			b += lb;
+			continue;
+		}
+
+		if (roman_value_char(*a) != 0 || roman_value_char(*b) != 0) {
+			const char *ra = a;
+			const char *rb = b;
+			while (roman_value_char(*ra) != 0) {
+				ra++;
+			}
+			while (roman_value_char(*rb) != 0) {
+				rb++;
+			}
+			int lena = (int)strlen(a0); /* bounds are conservative; string is null-terminated */
+			int lenb = (int)strlen(b0);
+			int toka = (int)(ra - a);
+			int tokb = (int)(rb - b);
+			int va = (toka > 0 && roman_token_at(a0, lena, (int)(a - a0), toka)) ? roman_parse(a, toka) : 0;
+			int vb = (tokb > 0 && roman_token_at(b0, lenb, (int)(b - b0), tokb)) ? roman_parse(b, tokb) : 0;
+			if (va > 0 && vb > 0) {
+				if (va != vb) {
+					return va < vb ? -1 : 1;
+				}
+				a = ra;
+				b = rb;
+				continue;
+			}
+			if (va > 0 || vb > 0) {
+				// One side is a roman numeral token and the other is not:
+				// compare the roman value against the other's text by falling
+				// through to normal char comparison.
+			}
+		}
+
+		int ca = tolower((unsigned char)*a);
+		int cb = tolower((unsigned char)*b);
+		if (ca != cb) {
+			return ca < cb ? -1 : 1;
+		}
+		a++;
+		b++;
+	}
+	if (*a == *b) {
+		return 0;
+	}
+	return *a ? 1 : -1;
 }
 
 // sortkey(x) inside SQL, so a database written before the column existed can be
@@ -1203,6 +1435,49 @@ static void build_sort_indexes(void) {
 	pthread_mutex_unlock(&db_lock);
 }
 
+// Bump when the sort key format changes. A mismatch regenerates every stored
+// key on first boot (see sortkeys_start_backfill).
+#define SORTKEY_VERSION 3
+
+static int sortkey_version_read(void) {
+	int v = 0;
+	pthread_mutex_lock(&db_lock);
+	if (db) {
+		sqlite3_stmt *stmt = NULL;
+		if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, NULL) == SQLITE_OK) {
+			if (sqlite3_step(stmt) == SQLITE_ROW) {
+				v = sqlite3_column_int(stmt, 0);
+			}
+			sqlite3_finalize(stmt);
+		}
+	}
+	pthread_mutex_unlock(&db_lock);
+	return v;
+}
+
+static void sortkey_version_write(int v) {
+	pthread_mutex_lock(&db_lock);
+	if (db) {
+		char sql[64];
+		snprintf(sql, sizeof(sql), "PRAGMA user_version=%d", v);
+		exec(sql);
+	}
+	pthread_mutex_unlock(&db_lock);
+}
+
+static void sortkeys_invalidate_all(void) {
+	pthread_mutex_lock(&db_lock);
+	if (db) {
+		for (size_t i = 0; i < sizeof(KEYED_TABLES) / sizeof(KEYED_TABLES[0]); i++) {
+			char sql[128];
+			snprintf(sql, sizeof(sql), "UPDATE %s SET sortkey=NULL", KEYED_TABLES[i].table);
+			exec(sql);
+		}
+	}
+	pthread_mutex_unlock(&db_lock);
+	sortkeys_ready = false;
+}
+
 static void *backfill_worker(void *arg) {
 	(void)arg;
 	thread_be_background("sortkeys");
@@ -1258,6 +1533,7 @@ static void *backfill_worker(void *arg) {
 
 	if (!backfill_stop && !sortkeys_missing()) {
 		build_sort_indexes();
+		sortkey_version_write(SORTKEY_VERSION);
 		sortkeys_ready = true;
 		printf("library: %d sort keys filled in in %u ms; the lists are indexed from now on\n", filled,
 			   now_ms() - started_ms);
@@ -1266,10 +1542,19 @@ static void *backfill_worker(void *arg) {
 }
 
 static void sortkeys_start_backfill(void) {
+	if (sortkey_version_read() != SORTKEY_VERSION) {
+		printf("library: sort key version changed; regenerating sort keys\n");
+		sortkeys_invalidate_all();
+		sortkey_version_write(0);
+	}
+
 	// The ordinary case: every boot but the first one after the upgrade.
 	if (!sortkeys_missing()) {
 		build_sort_indexes();
 		sortkeys_ready = true;
+		if (sortkey_version_read() != SORTKEY_VERSION) {
+			sortkey_version_write(SORTKEY_VERSION);
+		}
 		return;
 	}
 
@@ -1290,6 +1575,17 @@ static void backfill_stop_and_wait(void) {
 	pthread_join(backfill_thread, NULL);
 	backfill_started = false;
 }
+
+void library_sortkeys_regenerate(void) {
+	if (!db) {
+		return;
+	}
+	backfill_stop_and_wait();
+	sortkey_version_write(0);
+	sortkeys_start_backfill();
+}
+
+
 
 // Whether the ordered query may name the key. Favourites never may: they have
 // no such column and are ordered by when they were starred, not by name.

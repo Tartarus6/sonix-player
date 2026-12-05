@@ -1127,9 +1127,9 @@ static void keep_articles_cb(lv_event_t *e) {
 	bool keep = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
 	config_set_int("player", "skip_articles", keep ? 0 : 1);
 	config_save();
-	// Straight away, so a scan started from the row above it uses the answer
-	// the switch is showing.
+	// Straight away, so ordering and scans use the answer the switch is showing.
 	library_set_skip_articles(!keep);
+	library_sortkeys_regenerate();
 }
 
 // The retag check is part of Detect changes, and shown only while that is on.
