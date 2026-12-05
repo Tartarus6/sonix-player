@@ -1,0 +1,217 @@
+name: Release PR
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled, closed]
+
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    name: Validate release PR
+    if: >-
+      github.event.action != 'closed' &&
+      startsWith(github.head_ref, 'release/') &&
+      contains(github.event.pull_request.labels.*.name, 'release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          branch="${GITHUB_HEAD_REF#release/}"
+          branch="${branch#v}"
+          echo "version=$branch" >> "$GITHUB_OUTPUT"
+          echo "tag=v$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tools/check-release-version.sh sonix-packer/assets/R1/usr/resource/sonix/components/system-info.json
+          tools/check-release-version.sh sonix-packer/assets/R3PII/usr/resource/sonix/components/system-info.json
+
+      - name: Validate changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f CHANGELOG.md
+          grep -nE "^## \[?${{ steps.version.outputs.version }}\]?" CHANGELOG.md
+
+  build-release:
+    name: Build release images
+    needs: release-check
+    if: >-
+      github.event.action != 'closed' &&
+      startsWith(github.head_ref, 'release/') &&
+      contains(github.event.pull_request.labels.*.name, 'release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      RELEASE_BUILD: '1'
+      RELEASE_TAG: ${{ needs.release-check.outputs.tag }}
+    steps:
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git pkg-config \
+            libsdl2-dev libfreetype6-dev \
+            libopusfile-dev libwavpack-dev libasound2-dev \
+            p7zip-full squashfs-tools genisoimage \
+            wget texinfo bison flex \
+            libgmp-dev libmpfr-dev libmpc-dev
+
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build target binary
+        working-directory: sonix-player
+        run: |
+          export PATH="$(pwd)/../sonix-packer:$PATH"
+          make target -j$(nproc)
+
+      - name: Fetch stock firmware for R1
+        working-directory: sonix-packer
+        run: |
+          curl -L --fail -o r1_original.upt \
+            "https://oss.hiby.com/HiBy%20R1/en-us/2.0/17918591029925z1p5n0e9d5j4r1m4n6.upt"
+
+      - name: Fetch stock firmware for R3 Pro II
+        working-directory: sonix-packer
+        run: |
+          curl -L --fail -o r3proii_original.upt \
+            "https://oss.hiby.com/HiBy%20R3PROII/en-us/1.4/17697548205466c8s6a6n4y5c9k3m7g7.upt"
+
+      - name: Build firmware images
+        working-directory: sonix-packer
+        run: |
+          cp ../sonix-player/sonix_player .
+          ./sonix_firmware_packer.sh
+          ls -lh *.upt
+
+      - name: Create checksums
+        working-directory: sonix-packer
+        shell: bash
+        run: |
+          sha256sum r1.upt r3proii.upt > checksums.sha256
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonix-release-${{ needs.release-check.outputs.version }}
+          path: |
+            sonix-packer/r1.upt
+            sonix-packer/r3proii.upt
+            sonix-packer/checksums.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: >-
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'release/') &&
+      contains(github.event.pull_request.labels.*.name, 'release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    env:
+      RELEASE_BUILD: '1'
+    steps:
+      - name: Determine release version
+        id: version
+        shell: bash
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          version="${HEAD_REF#release/}"
+          version="${version#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git pkg-config \
+            libsdl2-dev libfreetype6-dev \
+            libopusfile-dev libwavpack-dev libasound2-dev \
+            p7zip-full squashfs-tools genisoimage \
+            wget texinfo bison flex \
+            libgmp-dev libmpfr-dev libmpc-dev
+
+      - name: Check out merged code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          submodules: recursive
+
+      - name: Validate release version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tools/check-release-version.sh sonix-packer/assets/R1/usr/resource/sonix/components/system-info.json
+          tools/check-release-version.sh sonix-packer/assets/R3PII/usr/resource/sonix/components/system-info.json
+
+      - name: Build target binary
+        working-directory: sonix-player
+        run: |
+          export PATH="$(pwd)/../sonix-packer:$PATH"
+          make target -j$(nproc)
+
+      - name: Fetch stock firmware for R1
+        working-directory: sonix-packer
+        run: |
+          curl -L --fail -o r1_original.upt \
+            "https://oss.hiby.com/HiBy%20R1/en-us/2.0/17918591029925z1p5n0e9d5j4r1m4n6.upt"
+
+      - name: Fetch stock firmware for R3 Pro II
+        working-directory: sonix-packer
+        run: |
+          curl -L --fail -o r3proii_original.upt \
+            "https://oss.hiby.com/HiBy%20R3PROII/en-us/1.4/17697548205466c8s6a6n4y5c9k3m7g7.upt"
+
+      - name: Build firmware images
+        working-directory: sonix-packer
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          cp ../sonix-player/sonix_player .
+          ./sonix_firmware_packer.sh
+
+      - name: Create checksums
+        working-directory: sonix-packer
+        shell: bash
+        run: |
+          sha256sum r1.upt r3proii.upt > checksums.sha256
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: sonix-packer
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --notes-file ../CHANGELOG.md \
+            r1.upt r3proii.upt checksums.sha256
