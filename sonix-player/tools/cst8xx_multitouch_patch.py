@@ -30,7 +30,7 @@ only ever produced tracking ids 0 and 1.
     python3 tools/cst8xx_multitouch_patch.py --revert [directory]
 
 The directory is the one holding cst8xx_touch.ko and cst8xx_touch.sh -- the
-module_driver of an unpacked rootfs, or of the packer's assets tree. With no
+module_driver of an unpacked rootfs, or of the repo's assets tree. With no
 directory the script works on whatever sits beside itself, so the two files can
 simply be copied next to it.
 

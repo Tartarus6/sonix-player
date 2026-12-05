@@ -2,7 +2,7 @@
 #
 # build.sh STOCK_ROOTFS OUT_DIR
 #
-# Builds the system libraries and programs that sonix-packer/assets puts in
+# Builds the system libraries and programs that the repo's assets/ puts in
 # place of the stock ones, for the device's glibc 2.22:
 #
 #   usr/lib/libssl.so.1.1, libcrypto.so.1.1   OpenSSL 1.1.1w

@@ -10,7 +10,7 @@
 
 ### Not needed with the open-source driver
 
-The packer's `assets/R3PII/module_driver/` now holds the open-source
+The repo's `assets/R3PII/module_driver/` now holds the open-source
 `gt9xx_touch.ko` from
 [hiby-custom-kernel](https://github.com/Tartarus6/hiby-custom-kernel), not
 HiBy's module, and that one has neither of the two problems below:
@@ -177,7 +177,7 @@ either way.
 
 ### Not needed with the open-source driver
 
-The packer's `assets/R1/module_driver/` now holds the open-source
+The repo's `assets/R1/module_driver/` now holds the open-source
 `cst8xx_touch.ko` from
 [hiby-custom-kernel](https://github.com/Tartarus6/hiby-custom-kernel), not
 HiBy's module, and that one has neither of the two problems below:
@@ -293,10 +293,10 @@ python3 tools/cst8xx_multitouch_patch.py --revert
 ```
 
 and a directory can be named instead, to work straight on an unpacked rootfs or
-on the packer's assets:
+on the repo's assets tree:
 
 ```bash
-python3 tools/cst8xx_multitouch_patch.py assets/R1/module_driver
+python3 tools/cst8xx_multitouch_patch.py ../assets/R1/module_driver
 ```
 
 Both files are copied to `*.orig` beside themselves before the first write, and

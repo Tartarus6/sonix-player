@@ -6,13 +6,13 @@ name: Language file check
 on:
   pull_request:
     paths:
-      - 'sonix-packer/assets/*/usr/resource/sonix/language/**'
+      - 'assets/*/usr/resource/sonix/language/**'
       - 'sonix-player/src/**'
       - 'scripts/check_languages.py'
   push:
     branches: [main]
     paths:
-      - 'sonix-packer/assets/*/usr/resource/sonix/language/**'
+      - 'assets/*/usr/resource/sonix/language/**'
       - 'sonix-player/src/**'
       - 'scripts/check_languages.py'
 

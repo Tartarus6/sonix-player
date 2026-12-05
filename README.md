@@ -107,11 +107,12 @@ make host -j$(nproc)
 ### Resources
 
 The player reads its language files, its streaming keys and some of its gui assets
-from a resource tree:
+from a resource tree. The host build uses the R1's, at
+`../assets/R1/usr/resource` relative to the folder it is run from, so run
+`sonix_player_host` from inside `sonix-player/`:
 
 ```
-sonix_player_host
-usr/
+assets/R1/usr/
 └── resource/
     └── sonix/
         ├── language/                    the 12 .ini files
@@ -122,15 +123,13 @@ usr/
         └── gui/                         some of the .png assets the UI loads at runtime - the rest are inside the binary.
 ```
 
-The easiest way to get one is to copy `usr/resource/` out of
-`sonix-packer/assets/R3PII/` or `sonix-packer/assets/R1/` into `usr/resource/`
-next to `sonix_player_host`: the language files, the fonts, the images and the
-`system-info.json` of that player come with it.
+The language files, the fonts, the images and the `system-info.json` of the R1
+come with it. To simulate the R3 Pro II instead, change `RESOURCE_DIR` in
+`src/system/core/respath.h` to `../assets/R3PII/usr/resource`.
 
 Without the language files the interface draws raw tags instead of words, and says so on the first line of the log. Without `streaming-keys.bin` everything works except Tidal, Qobuz, and Podcast Index. The simulator also reads a plain `streaming-keys.ini` in the same folder.
 
-Fonts are looked for in `usr/resource/sonix/fonts` first and fall back to
-`assets/fonts` in the repo, so a tree without a resource folder still has text.
+Fonts are looked for in the resource tree's `sonix/fonts`.
 
 ### Run
 
@@ -270,10 +269,11 @@ sonix-packer/
 ├── r1_original.upt          the stock firmware of the R1, from HiBy
 ├── sonix_player             the binary from `make target`
 ├── sonix_launch             also from `make target`; optional
-├── kernel/                  xImage-R3PII and xImage-R1; optional
-└── assets/
-    ├── R3PII/               the overlay for the R3 Pro II
-    └── R1/                  the overlay for the R1
+└── kernel/                  xImage-R3PII and xImage-R1; optional
+
+assets/                      at the top of the repo, beside sonix-packer/
+├── R3PII/                   the overlay for the R3 Pro II
+└── R1/                      the overlay for the R1
 ```
 
 It builds one image for each stock firmware it finds. With only one of the two
@@ -485,10 +485,10 @@ build needs no Python at all. Re-run the script only when its input changes.
 
 | generated | from | script |
 |---|---|---|
-| `src/gui/shell/icons.c`, `icons.h` | `assets/icons/*.svg`, `*.png` | `tools/svg_to_lvgl.py` |
+| `src/gui/shell/icons.c`, `icons.h` | `icons/*.svg`, `*.png` | `tools/svg_to_lvgl.py` |
 | `src/system/net/webpage.h` | `web/index.html`, `web/icons`, `web/img` | `tools/web_to_c.py` |
 | `src/system/device/tzrules.c` | the system's tzdata (`/usr/share/zoneinfo`) | `tools/tz_rules.py` |
-| `ZAP_POINTS` in `src/system/device/chargescreen.c` | `assets/icons/zap-device-off.svg` | `tools/charge_zap.py` prints the table, to paste in |
+| `ZAP_POINTS` in `src/system/device/chargescreen.c` | `icons/zap-device-off.svg` | `tools/charge_zap.py` prints the table, to paste in |
 | `src/system/input/jpdict_data.c`, `jpdict_data.h` | the default dictionary of `lv_ime_jp_lite.c` | `tools/gen_jpdict.py` |
 
 ```bash
@@ -519,26 +519,23 @@ sonix-player/
 │
 ├── .github/                         the issue forms, and the workflow that checks bug reports for a log
 │
+├── assets/                          the per-model overlays the packer copies over the rootfs
+│   ├── R3PII/                       the R3 Pro II overlay
+│   │   ├── etc/                     boot logos (480x720), start scripts, D-Bus policy, cert.pem
+│   │   ├── module_driver/           the open-source modules, gt9xx_touch.ko among them; gt9xx_touch.sh for five fingers and leds_sgm31324_add.sh with 3 added LED registers
+│   │   └── usr/                     bluealsa 4.3.1, resources required by Sonix Player
+│   └── R1/                          the R1 overlay
+│       ├── etc/                     boot logos (480x800), start scripts, D-Bus policy, cert.pem
+│       ├── module_driver/           the open-source modules, cst8xx_touch.ko among them; cst8xx_touch.sh for two fingers
+│       └── usr/                     bluealsa 4.3.1, resources required by Sonix Player
+│
 ├── sonix-packer/
-│   ├── assets/
-│   │   ├── R3PII/                   the R3 Pro II overlay
-│   │   │   ├── etc/                 boot logos (480x720), start scripts, D-Bus policy, cert.pem
-│   │   │   ├── module_driver/       the open-source modules, gt9xx_touch.ko among them; gt9xx_touch.sh for five fingers and leds_sgm31324_add.sh with 3 added LED registers
-│   │   │   └── usr/                 bluealsa 4.3.1, resources required by Sonix Player
-│   │   └── R1/                      the R1 overlay
-│   │       ├── etc/                 boot logos (480x800), start scripts, D-Bus policy, cert.pem
-│   │       ├── module_driver/       the open-source modules, cst8xx_touch.ko among them; cst8xx_touch.sh for two fingers
-│   │       └── usr/                 bluealsa 4.3.1, resources required by Sonix Player
-│   │                                
 │   ├── kernel/                      xImage-R3PII and xImage-R1, from hiby-custom-kernel
 │   └── sonix_firmware_packer.sh     
 │
 │
 ├── sonix-player/                    
-│   ├── assets/                      
-│   │   ├── gui/                     some of the .png assets the UI loads at runtime - the rest are inside the binary.
-│   │   ├── fonts/                   the faces: default, bold, Japanese, etc.
-│   │   └── icons/                   237 SVGs and PNGs, baked into src/gui/shell/icons.c
+│   ├── icons/                       237 SVGs and PNGs, baked into src/gui/shell/icons.c
 │   │   
 │   │
 │   ├── launcher/                    sonix_launch.c: runs the player, reboots when it exits
