@@ -4,6 +4,7 @@
 #include "src/gui/nowplaying/cover.h"
 #include "src/gui/shell/gui.h"
 #include "src/system/library/library.h"
+#include "src/system/library/lyrics.h"
 #include "src/system/streaming/podcast.h" // podcast_feed_t
 
 #include "lvgl/lvgl.h"
@@ -58,6 +59,7 @@ typedef enum {
 	PLAYER_LAYOUT_STANDARD = 0,
 	PLAYER_LAYOUT_ALTERNATIVE = 1,
 	PLAYER_LAYOUT_STUDIO = 2,
+	PLAYER_LAYOUT_POD = 4, // podplayer.h: frosted glass card over blurred sleeve
 } player_layout_t;
 
 player_layout_t player_layout_get(void);
@@ -159,5 +161,26 @@ bool player_cover_copy(int size, cover_image_t *out, uint64_t *id);
 void player_set_statusbar_always(bool on);
 bool player_statusbar_always(void);
 
+// Shared now-playing actions borrowed by full-screen player arrangements.
+bool player_current_is_favourite(void);
+void player_toggle_favourite(void);
+void player_mode_changed(void);
+const lyrics_t *player_current_lyrics(void);
+void player_lyrics_search(void);
+void player_open_more_menu(lv_obj_t *anchor);
+
+typedef enum {
+	PLAYER_KIND_MUSIC,
+	PLAYER_KIND_BOOK,
+	PLAYER_KIND_PODCAST,
+} player_kind_t;
+player_kind_t player_kind(void);
+void player_skip_icons(const lv_image_dsc_t **prev, const lv_image_dsc_t **next);
+int player_speed_permille(void);
+void player_open_speed_menu(lv_obj_t *anchor);
+bool player_book_has_chapters(void);
+void player_book_chapters(void);
+void player_book_add_bookmark(void);
+bool player_cover_tone(uint32_t *tone);
 
 #endif
