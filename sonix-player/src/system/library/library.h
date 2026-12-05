@@ -392,11 +392,20 @@ typedef enum {
 	LIBRARY_QUALITY_DSD,
 } library_quality_t;
 
-// The badge for one indexed track, by path. `rate_out` and `bits_out` are
-// optional and receive what was stored (zero when the scan could not read
-// them). A lossless file whose numbers are unknown answers NONE rather than a
-// guess: no badge is better than a wrong one.
-library_quality_t library_track_quality(const char *path, int *rate_out, int *bits_out);
+// What one indexed track is, by path, for the line under its title in the
+// lists: its badge, what its container is called, the numbers the scan read
+// and its average bitrate. False, and everything zero, when it is not indexed.
+typedef struct {
+	library_quality_t quality;
+	char format[16]; // "FLAC", "MP3", "DSD64"...; empty for a code it does not know
+	bool lossy;
+	bool dsd;
+	int rate; // Hz, 0 when the scan could not read it
+	int bits; // 0 when the scan could not read it
+	int kbps; // size * 8 / length; 0 without a length, or for a track of a CUE sheet
+} library_track_audio_t;
+
+bool library_track_audio(const char *path, library_track_audio_t *out);
 
 // The length of one indexed track in seconds, by path, as the scan stored it.
 // -1 when it is not indexed or the scan could not read it.
