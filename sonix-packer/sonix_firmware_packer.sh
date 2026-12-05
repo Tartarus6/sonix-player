@@ -401,6 +401,10 @@ done
   r3proii_original.upt / r1_original.upt next to this script."
 
 BUILD_STAMP="$(get_stamp "$PLAYER_BIN")"
+if [ "${RELEASE_BUILD:-0}" != "1" ]; then
+	SHA=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || true)
+	BUILD_STAMP="dev-${SHA:-$BUILD_STAMP}"
+fi
 TODAY="$(date +%d%m%Y)"
 say "    binary:  sonix_player, $(get_size "$PLAYER_BIN") bytes, built $BUILD_STAMP"
 if [ "${BUILD_STAMP:0:8}" != "$TODAY" ]; then
@@ -906,6 +910,10 @@ build_one() {
 	[ "$FOUND_NAME" = "$MODEL_NAME" ] || die "$SYSTEM_INFO says device-name \"$FOUND_NAME\",
 	  but this is the $MODEL_NAME image. Check assets/$MODEL_DIR/$SYSTEM_INFO."
 	say "    device-name = $FOUND_NAME"
+
+	if [ "${RELEASE_BUILD:-0}" != "1" ]; then
+		sh "$SCRIPT_DIR/../tools/apply-dev-version.sh" "$JSON"
+	fi
 
 	# Whatever case the key was written in. The player reads it case-insensitively
 	# (find_nocase in src/system/device/sysinfo.c), so "Build_version" and
