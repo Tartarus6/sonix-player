@@ -1104,7 +1104,6 @@ static lv_obj_t *allow_delete_switch;
 static lv_obj_t *library_screen;
 static lv_obj_t *album_view_switch;
 static lv_obj_t *album_head_switch;
-static lv_obj_t *quality_badges_switch;
 static lv_obj_t *go_to_current_switch;
 
 static void folder_chain_cb(lv_event_t *e) {
@@ -1373,8 +1372,43 @@ static void go_to_current_cb(lv_event_t *e) {
 	medialist_set_go_to_current(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
-static void quality_badges_cb(lv_event_t *e) {
-	medialist_set_quality_badges(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+// "Audio quality": a switch, and under it one pill per thing a track row can
+// say about its file. As with "Show artist", the last pill on stays on.
+static lv_obj_t *quality_switch;
+static lv_obj_t *quality_pills;
+#define QUALITY_PILLS 3
+static lv_obj_t *quality_pill[QUALITY_PILLS];
+static const int QUALITY_PILL_BITS[QUALITY_PILLS] = {MEDIALIST_QUALITY_ICON, MEDIALIST_QUALITY_FORMAT, MEDIALIST_QUALITY_DETAILS};
+
+static void quality_refresh(void) {
+	if (!quality_switch) {
+		return;
+	}
+	bool on = medialist_quality_badges();
+	int parts = medialist_quality_parts();
+	lv_obj_set_state(quality_switch, LV_STATE_CHECKED, on);
+	lv_obj_set_hidden(quality_pills, !on);
+	for (int i = 0; i < QUALITY_PILLS; i++) {
+		settingsrow_pill_active(quality_pill[i], (parts & QUALITY_PILL_BITS[i]) != 0);
+	}
+}
+
+static void quality_toggle_cb(lv_event_t *e) {
+	(void)e;
+	medialist_set_quality(lv_obj_has_state(quality_switch, LV_STATE_CHECKED), medialist_quality_parts());
+	quality_refresh();
+}
+
+static void quality_pick_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	int parts = medialist_quality_parts() ^ (int)(intptr_t)lv_event_get_user_data(e);
+	if ((parts & MEDIALIST_QUALITY_ALL) == 0) {
+		return; // the last one stays on
+	}
+	medialist_set_quality(medialist_quality_badges(), parts);
+	quality_refresh();
 }
 
 // "Show artist": a switch, and under it one pill per list it can be shown on.
@@ -1536,14 +1570,16 @@ static void build_library_page(gui_config_t *cfg) {
 	artist_refresh();
 	theme_register_refresh(artist_refresh);
 
-	// A small mark under a track's title saying what the file is. It comes from
-	// what the scan wrote down, so a library indexed by an older build wears no
-	// badges until it is scanned again.
-	settingsrow_toggle(container, "audio_quality", &quality_badges_switch, quality_badges_cb);
-	option_note(container, "musicsettings_shows_the_tracks_audio_quality_wi");
-	if (medialist_quality_badges()) {
-		lv_obj_add_state(quality_badges_switch, LV_STATE_CHECKED);
-	}
+	// What a track's file is, under its title, as much of it as the pills pick.
+	// It comes from what the scan wrote down, so a library indexed by an older
+	// build shows nothing until it is scanned again.
+	settingsrow_toggle_pills(container, "audio_quality", quality_toggle_cb, &quality_switch, &quality_pills);
+	quality_pill[0] = settingsrow_pill(quality_pills, "musicsettings_quality_icon", MEDIALIST_QUALITY_ICON, quality_pick_cb);
+	quality_pill[1] = settingsrow_pill(quality_pills, "musicsettings_quality_format", MEDIALIST_QUALITY_FORMAT, quality_pick_cb);
+	quality_pill[2] = settingsrow_pill(quality_pills, "musicsettings_quality_details", MEDIALIST_QUALITY_DETAILS, quality_pick_cb);
+	option_note(container, "musicsettings_audio_quality_note");
+	quality_refresh();
+	theme_register_refresh(quality_refresh);
 
 	// The library lists open on what is playing: the track in All tracks, what
 	// it belongs to in the others.

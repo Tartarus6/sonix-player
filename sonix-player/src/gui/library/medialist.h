@@ -56,10 +56,20 @@ void medialist_set_go_to_current(bool on);
 bool medialist_allow_delete(void);
 void medialist_set_allow_delete(bool on);
 
-// Whether a track row wears a small badge saying what it is -- lossy, CD,
-// hi-res or DSD -- under its title. Off by default.
+// Whether a track row says what its file is, under its title. Off by default;
+// Music > Library > Audio quality.
 bool medialist_quality_badges(void);
-void medialist_set_quality_badges(bool on);
+
+// What that line says, picked in the setting's pills: the coloured badge, the
+// format (FLAC, MP3, DSD64...) in the colour the LED shows for its rate, and
+// the number that tells the file's quality: bit depth and rate for a lossless
+// file (24/96), the bitrate for a lossy one (320 kbps), the rate for DSD.
+#define MEDIALIST_QUALITY_ICON 1
+#define MEDIALIST_QUALITY_FORMAT 2
+#define MEDIALIST_QUALITY_DETAILS 4
+#define MEDIALIST_QUALITY_ALL (MEDIALIST_QUALITY_ICON | MEDIALIST_QUALITY_FORMAT | MEDIALIST_QUALITY_DETAILS)
+int medialist_quality_parts(void);
+void medialist_set_quality(bool on, int parts);
 
 // "Show artist": the artist under the title of each row, on the lists `lists`
 // picks out -- all the tracks, the albums, a genre's albums and tracks, the
