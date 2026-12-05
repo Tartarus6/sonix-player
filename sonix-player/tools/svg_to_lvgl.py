@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Rasterises the SVG icons in assets/icons/ into a C source file LVGL can draw
+Rasterises the SVG icons in icons/ into a C source file LVGL can draw
 (src/gui/shell/icons.c + icons.h).
 
 The generated file is checked into the repo, so building the player does NOT
@@ -31,7 +31,7 @@ except ImportError:
 import io
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ICON_DIR = os.path.join(REPO_ROOT, "assets", "icons")
+ICON_DIR = os.path.join(REPO_ROOT, "icons")
 OUT_C = os.path.join(REPO_ROOT, "src", "gui", "shell", "icons.c")
 OUT_H = os.path.join(REPO_ROOT, "src", "gui", "shell", "icons.h")
 

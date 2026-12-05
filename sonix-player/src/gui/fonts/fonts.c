@@ -26,20 +26,12 @@
 
 #define FONT_DIR SONIX_RESOURCE_DIR "/fonts"
 
-// Host fallback: the copies in the repository, when there is no resource tree.
-#ifdef HOST_BUILD
-#define FONT_DIR_FALLBACK "assets/fonts"
-#else
-#define FONT_DIR_FALLBACK FONT_DIR
-#endif
-
 // The main faces ship as .ttf on some firmwares and .otf on others, and
 // FreeType reads both. Each face is therefore a list of candidate names, tried
 // in order, and the first one present wins. A default face that is not found
 // means an interface with no text in it at all.
 #define FACE_FILES(base)                                                                                               \
-	{FONT_DIR "/" base ".ttf", FONT_DIR "/" base ".otf", FONT_DIR_FALLBACK "/" base ".ttf",                          \
-	 FONT_DIR_FALLBACK "/" base ".otf", NULL}
+	{FONT_DIR "/" base ".ttf", FONT_DIR "/" base ".otf"}
 
 static const char *const FONT_DEFAULT_FILES[] = FACE_FILES("default");
 static const char *const FONT_BOLD_FILES[] = FACE_FILES("bold");
@@ -338,7 +330,7 @@ bool fonts_init(void) {
 	japanese_ui = strcmp(lang_current(), FONTS_JAPANESE_LANGUAGE) == 0;
 
 	if (!regular_file) {
-		fprintf(stderr, "fonts: no default.ttf or default.otf in %s or %s\n", FONT_DIR, FONT_DIR_FALLBACK);
+		fprintf(stderr, "fonts: no default.ttf or default.otf in %s\n", FONT_DIR);
 		return false;
 	}
 

@@ -4,7 +4,7 @@
 
 """Check that every language file defines the same keys as English.ini.
 
-For each device folder under sonix-packer/assets/*/usr/resource/sonix/language:
+For each device folder under assets/*/usr/resource/sonix/language:
   - every key in English.ini must exist in every other language file
   - no language file may have keys that English.ini lacks (stale/typo keys)
   - no file may define the same key twice
@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LANG_DIRS = sorted(ROOT.glob("sonix-packer/assets/*/usr/resource/sonix/language"))
+LANG_DIRS = sorted(ROOT.glob("assets/*/usr/resource/sonix/language"))
 SRC = ROOT / "sonix-player" / "src"
 REFERENCE = "English.ini"
 PLACEHOLDER = re.compile(r"%[-+#0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z)?[diouxXcsfeEgGp%]")

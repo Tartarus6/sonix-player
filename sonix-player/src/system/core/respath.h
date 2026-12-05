@@ -4,7 +4,9 @@
 // Root of the resource tree. Absolute on the device, relative to the working
 // directory on the host.
 #ifdef HOST_BUILD
-#define RESOURCE_DIR "usr/resource"
+// NOTE: R1 is just used as an arbitrary default
+// TODO: make this path more robust, so that it can be run from various directories
+#define RESOURCE_DIR "../assets/R1/usr/resource"
 #else
 #define RESOURCE_DIR "/usr/resource"
 #endif

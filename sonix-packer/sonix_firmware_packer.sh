@@ -3,7 +3,7 @@
 # Builds HiByOS firmware images that boot Sonix Player instead of the stock
 # music player -- one per model, from one binary and one set of assets.
 #
-# Everything it needs sits next to it:
+# Almost everything it needs sits next to it:
 #
 #   sonix_firmware_packer.sh   this script
 #   r3proii_original.upt       the stock firmware of the R3 Pro II
@@ -18,7 +18,10 @@
 #   kernel/modules.builtin-R1     name per line: their .ko and loader scripts
 #                              are taken out of module_driver/ (optional,
 #                              read only with the xImage beside it)
-#   assets/
+#
+# and one level up, at the top of the repo:
+#
+#   ../assets/
 #       R3PII/
 #       R1/
 #       |
@@ -80,6 +83,9 @@ die()  { echo -e "${RED}Error:${NC} $*" >&2; exit 1; }
 # Where everything lives
 # ==========================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+# The per-model rootfs trees, at the top of the repo, beside this folder.
+ASSETS_DIR="$(cd "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)/assets"
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
@@ -376,8 +382,7 @@ fi
 
 [ -f "$PLAYER_BIN" ] || die "sonix_player is not next to this script."
 
-ASSETS_DIR="$SCRIPT_DIR/assets"
-[ -d "$ASSETS_DIR" ] || die "there is no assets folder next to this script."
+[ -d "$ASSETS_DIR" ] || die "there is no assets folder at $ASSETS_DIR (the top of the repo)."
 
 # Which models can be built at all. A stock firmware that is not here is not an
 # error -- it is a model this person does not own.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Flattens the bolt of assets/icons/zap-device-off.svg into the polygon the
+Flattens the bolt of icons/zap-device-off.svg into the polygon the
 charging screen draws (src/system/device/chargescreen.c, ZAP_POINTS).
 
 The screen is drawn before LVGL or any SVG renderer runs, so the outline is
@@ -18,7 +18,7 @@ import os
 import re
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SVG = os.path.join(REPO_ROOT, "assets", "icons", "zap-device-off.svg")
+SVG = os.path.join(REPO_ROOT, "icons", "zap-device-off.svg")
 
 # Segments per arc: the corners are at most 1.5 units across.
 ARC_STEPS = 6

@@ -15,8 +15,8 @@ it in.
     python3 tools/seal_streamkeys.py open streaming-keys.bin
 
 `seal` makes streaming-keys.key the first time and reuses it afterwards; with
-no -o it writes into every assets tree of sonix-packer. `open` prints what a
-.bin holds, to check it. Rebuild the player after a new key.
+no -o it writes into every assets tree at the top of the repo. `open` prints
+what a .bin holds, to check it. Rebuild the player after a new key.
 
 What this buys: the image no longer carries the keys in a file anyone can read
 after unpacking it. What it does not: the key is in the binary, and whoever
@@ -39,7 +39,7 @@ import os
 import sys
 
 PLAYER_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PACKER_ASSETS = os.path.join(os.path.dirname(PLAYER_ROOT), "sonix-packer", "assets")
+PACKER_ASSETS = os.path.join(os.path.dirname(PLAYER_ROOT), "assets")
 COMPONENTS = os.path.join("usr", "resource", "sonix", "components")
 
 DEFAULT_INI = os.path.join(PLAYER_ROOT, "streaming-keys.ini")
@@ -132,7 +132,7 @@ def cmd_seal(args):
 
     targets = args.out or asset_targets()
     if not targets:
-        die("no sonix-packer assets found; say where with -o")
+        die("no assets trees found at the top of the repo; say where with -o")
     for path in targets:
         with open(path, "wb") as f:
             f.write(seal(key, plain))
