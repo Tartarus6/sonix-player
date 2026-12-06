@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+CONF="${1:-/usr/data/wireguard/wg0.conf}"
+IFACE="${WG_IFACE:-wg0}"
+[ -f "$CONF" ] || { echo "wg-up: missing $CONF" >&2; exit 1; }
+ADDR=$(grep -E '^ADDRESS=' "$CONF" | head -n1 | cut -d= -f2-)
+[ -n "$ADDR" ] || { echo "wg-up: ADDRESS missing in $CONF" >&2; exit 1; }
+TMP=/tmp/wg0.$$.conf
+awk 'BEGIN{p=0} /^$/{p=1;next} p{print}' "$CONF" > "$TMP"
+ip link show "$IFACE" >/dev/null 2>&1 || ip link add dev "$IFACE" type wireguard
+ip address flush dev "$IFACE" 2>/dev/null || true
+ip address add "$ADDR" dev "$IFACE"
+wg setconf "$IFACE" "$TMP"
+rm -f "$TMP"
+ip link set up dev "$IFACE"
+echo "wg-up: $IFACE up ($ADDR)"

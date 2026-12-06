@@ -1,0 +1,41 @@
+#!/bin/sh
+#
+# Bring up WireGuard if a config exists. No-op by default.
+#
+
+CONF=/usr/data/wireguard/wg0.conf
+if [ ! -f "$CONF" ]; then
+	for alt in /mnt/sd_0/wireguard/wg0.conf /mnt/sd_0/wg0.conf /usr/data/wg0.conf; do
+		if [ -f "$alt" ]; then
+			mkdir -p /usr/data/wireguard
+			cp "$alt" /usr/data/wireguard/wg0.conf
+			chmod 600 /usr/data/wireguard/wg0.conf
+			CONF=/usr/data/wireguard/wg0.conf
+			echo "wireguard: copied config from $alt"
+			break
+		fi
+	done
+fi
+
+case "$1" in
+  start)
+	if [ -f "$CONF" ]; then
+		printf "Starting wireguard: "
+		/usr/bin/wg-up "$CONF" && echo "OK" || echo "FAIL"
+	else
+		echo "wireguard: no config (skipping)"
+	fi
+	;;
+  stop)
+	printf "Stopping wireguard: "
+	/usr/bin/wg-down && echo "OK" || echo "FAIL"
+	;;
+  restart|reload)
+	$0 stop
+	$0 start
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac
