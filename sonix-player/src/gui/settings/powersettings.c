@@ -24,7 +24,7 @@ static const struct {
 	int minutes;
 	const char *label;
 } AUTO_OFF[] = {
-	{15, "power_15_minutes"}, {30, "power_30_minutes"}, {60, "power_1_hour"}, {120, "power_2_hours"}, {180, "power_3_hours"}, {360, "power_6_hours"},
+	{15, "power_15_minutes"}, {30, "power_30_minutes"}, {60, "power_1_hour"}, {120, "power_2_hours"}, {180, "power_3_hours"}, {360, "power_6_hours"}, {720, "power_12_hours"}, {1440, "power_24_hours"}, {2880, "power_48_hours"},
 };
 #define AUTO_OFF_COUNT ((int)(sizeof(AUTO_OFF) / sizeof(AUTO_OFF[0])))
 
@@ -34,7 +34,10 @@ static const struct {
 	int seconds;
 	const char *label;
 } STANDBY_AFTER[] = {
-	{60, "power_1_minute"}, {180, "power_3_minutes"}, {300, "power_5_minutes"}, {600, "power_10_minutes"},
+	{60, "power_1_minute"},
+	{180, "power_3_minutes"},
+	{300, "power_5_minutes"},
+	{600, "power_10_minutes"},
 };
 #define STANDBY_AFTER_COUNT ((int)(sizeof(STANDBY_AFTER) / sizeof(STANDBY_AFTER[0])))
 
@@ -107,8 +110,7 @@ void powersettings_apply(void) {
 			config_save();
 		}
 		power_set_charge_limit(100);
-		axpcharge_set(config_get_bool("power", "charge_limit_80", false),
-					  config_get_bool("power", "charge_500ma", false));
+		axpcharge_set(config_get_bool("power", "charge_limit_80", false), config_get_bool("power", "charge_500ma", false));
 	} else {
 		power_set_charge_limit(CHARGE_LIMIT_MIN + (charge_index() * CHARGE_LIMIT_STEP));
 	}
@@ -282,9 +284,7 @@ void powersettings_init(gui_config_t *cfg) {
 	// waits for is the screen going dark, and that timeout lives on the Screen
 	// page, beside the brightness it belongs with; how long it then waits is
 	// the slider on this card, there only while standby is on.
-	standby_card = settingsrow_toggle_slider(container, "power_standby_mem", STANDBY_AFTER_COUNT, &standby_switch,
-											 &standby_value, &standby_slider, standby_toggled_cb,
-											 standby_after_changed_cb);
+	standby_card = settingsrow_toggle_slider(container, "power_standby_mem", STANDBY_AFTER_COUNT, &standby_switch, &standby_value, &standby_slider, standby_toggled_cb, standby_after_changed_cb);
 	lv_slider_set_value(standby_slider, standby_after_index(), LV_ANIM_OFF);
 	lv_obj_t *standby_note = lv_label_create(container);
 	lv_label_set_long_mode(standby_note, LV_LABEL_LONG_WRAP);
@@ -307,8 +307,7 @@ void powersettings_init(gui_config_t *cfg) {
 		lv_label_set_text(limit_note, tr("power_charge_limit_80_note"));
 		settingsrow_toggle(container, "power_charge_500ma", &axp_current_switch, axp_current_toggled_cb);
 	} else {
-		settingsrow_slider(container, "power_charge_limit", CHARGE_LIMIT_COUNT, &charge_value, &charge_slider,
-						   charge_changed_cb);
+		settingsrow_slider(container, "power_charge_limit", CHARGE_LIMIT_COUNT, &charge_value, &charge_slider, charge_changed_cb);
 		lv_slider_set_value(charge_slider, charge_index(), LV_ANIM_OFF);
 	}
 
@@ -330,9 +329,7 @@ void powersettings_init(gui_config_t *cfg) {
 
 	// Toggle and "after how long" on one card: the slider is only there while
 	// the option is on.
-	auto_off_card = settingsrow_toggle_slider(container, "power_auto_power_off", AUTO_OFF_COUNT,
-											  &auto_off_switch, &auto_off_value, &auto_off_slider,
-											  auto_off_toggled_cb, auto_off_changed_cb);
+	auto_off_card = settingsrow_toggle_slider(container, "power_auto_power_off", AUTO_OFF_COUNT, &auto_off_switch, &auto_off_value, &auto_off_slider, auto_off_toggled_cb, auto_off_changed_cb);
 	lv_slider_set_value(auto_off_slider, auto_off_index(), LV_ANIM_OFF);
 
 	// If the charger driver has no control node there is nothing to enforce
@@ -343,8 +340,7 @@ void powersettings_init(gui_config_t *cfg) {
 	lv_obj_set_width(charge_note, lv_pct(100));
 	lv_obj_add_style(charge_note, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(charge_note, &font_ui_22, 0);
-	lv_label_set_text(charge_note, pmic || power_charge_limit_supported() ? tr("power_auto_off_note")
-																	   : tr("power_charge_limit_unavailable"));
+	lv_label_set_text(charge_note, pmic || power_charge_limit_supported() ? tr("power_auto_off_note") : tr("power_charge_limit_unavailable"));
 
 	// Everything saved becomes effective now, at startup -- including the LED
 	// standby option, which lives in led.c rather than power.c.
