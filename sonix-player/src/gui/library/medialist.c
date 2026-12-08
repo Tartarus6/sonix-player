@@ -395,6 +395,9 @@ static unsigned sort_added_mask;
 // Which lists run by release year. Same shape again; a list is by year or by
 // date or by name, never two of them, and the direction bit says which way.
 static unsigned sort_year_mask;
+// Which lists run by album artist, then release year. Same shape again; exclusive
+// with by-date and by-year, and the direction bit reverses only the artist key.
+static unsigned sort_artist_mask;
 // The disc button on an artist's own lists: on, an artist opened as a track
 // list -- from the search, or from the Artists list with Album view off --
 // opens as their records instead.
@@ -525,6 +528,22 @@ static void sort_set_year(library_list_t kind, bool year) {
 	config_save();
 }
 
+static bool sort_is_artist(library_list_t kind) { return (sort_artist_mask & (1u << (unsigned)kind)) != 0; }
+
+static void sort_set_artist(library_list_t kind, bool artist) {
+	if (artist) {
+		sort_artist_mask |= 1u << (unsigned)kind;
+		sort_added_mask &= ~(1u << (unsigned)kind);
+		sort_year_mask &= ~(1u << (unsigned)kind);
+		config_set_int("library", "sort_added", (long)sort_added_mask);
+		config_set_int("library", "sort_year", (long)sort_year_mask);
+	} else {
+		sort_artist_mask &= ~(1u << (unsigned)kind);
+	}
+	config_set_int("library", "sort_artist", (long)sort_artist_mask);
+	config_save();
+}
+
 // The lists that can run by date as well as by name: every track, every
 // record, every artist and every album artist -- the last three by their
 // newest file, so an artist with a new record comes up with it. Genres have no
@@ -543,13 +562,21 @@ static bool sort_can_year(library_list_t kind, library_filter_t filter) {
 	return (kind == LIBRARY_LIST_TRACKS || kind == LIBRARY_LIST_ALBUMS) && filter == LIBRARY_FILTER_NONE;
 }
 
+// Albums can run by album artist, then release year. Unfiltered albums only.
+static bool sort_can_artist(library_list_t kind, library_filter_t filter) {
+	return kind == LIBRARY_LIST_ALBUMS && filter == LIBRARY_FILTER_NONE;
+}
+
 // The order a list is opened with, and whether the handle reads it backwards.
 // Z-A and newest first are the ascending list read backwards; by year the
 // database runs it either way itself, so the rows without a year stay at the
 // end in both.
 static void sort_order_for(library_list_t kind, library_filter_t filter, library_order_t *order, bool *desc) {
 	bool reversed = sort_is_desc(kind);
-	if (sort_can_year(kind, filter) && sort_is_year(kind)) {
+	if (sort_can_artist(kind, filter) && sort_is_artist(kind)) {
+		*order = reversed ? LIBRARY_ORDER_ARTIST_YEAR_DESC : LIBRARY_ORDER_ARTIST_YEAR;
+		*desc = false;
+	} else if (sort_can_year(kind, filter) && sort_is_year(kind)) {
 		*order = reversed ? LIBRARY_ORDER_YEAR_DESC : LIBRARY_ORDER_YEAR;
 		*desc = false;
 	} else if (sort_can_date(kind, filter) && sort_is_added(kind)) {
@@ -2462,6 +2489,9 @@ static bool sort_by_date(const panel_t *p) { return sort_can_date(p->kind, p->fi
 // Whether it runs by release year.
 static bool sort_by_year(const panel_t *p) { return sort_can_year(p->kind, p->filter) && sort_is_year(p->kind); }
 
+// Whether it runs by album artist, then release year.
+static bool sort_by_artist(const panel_t *p) { return sort_can_artist(p->kind, p->filter) && sort_is_artist(p->kind); }
+
 // The sort button's glyph says how the list runs now: by name, by date or by
 // year, and which way. By name and by date the arrow points the way the list
 // reads; the year glyphs have theirs the other way round, down for the years
@@ -3019,6 +3049,8 @@ typedef enum {
 	SORT_ADDED_OLD,
 	SORT_YEAR_UP,
 	SORT_YEAR_DOWN,
+	SORT_ARTIST_AZ,
+	SORT_ARTIST_ZA,
 	SORT_CHOICES,
 } sort_choice_t;
 
@@ -3032,7 +3064,9 @@ static void sort_picked(void *user) {
 	sort_choice_t choice = (sort_choice_t)(intptr_t)user;
 	sort_set_added(p->kind, choice == SORT_ADDED_NEW || choice == SORT_ADDED_OLD);
 	sort_set_year(p->kind, choice == SORT_YEAR_UP || choice == SORT_YEAR_DOWN);
-	sort_set_desc(p->kind, choice == SORT_NAME_ZA || choice == SORT_ADDED_NEW || choice == SORT_YEAR_DOWN);
+	sort_set_artist(p->kind, choice == SORT_ARTIST_AZ || choice == SORT_ARTIST_ZA);
+	sort_set_desc(p->kind,
+				  choice == SORT_NAME_ZA || choice == SORT_ADDED_NEW || choice == SORT_YEAR_DOWN || choice == SORT_ARTIST_ZA);
 	reload_current(p);
 }
 
@@ -3051,7 +3085,9 @@ static void sort_clicked_cb(lv_event_t *e) {
 
 	bool desc = sort_is_desc(p->kind);
 	sort_choice_t current = desc ? SORT_NAME_ZA : SORT_NAME_AZ;
-	if (sort_by_year(p)) {
+	if (sort_by_artist(p)) {
+		current = desc ? SORT_ARTIST_ZA : SORT_ARTIST_AZ;
+	} else if (sort_by_year(p)) {
 		current = desc ? SORT_YEAR_DOWN : SORT_YEAR_UP;
 	} else if (sort_by_date(p)) {
 		current = desc ? SORT_ADDED_NEW : SORT_ADDED_OLD;
@@ -3061,11 +3097,24 @@ static void sort_clicked_cb(lv_event_t *e) {
 		[SORT_NAME_AZ] = "medialist_sort_name_az",	   [SORT_NAME_ZA] = "medialist_sort_name_za",
 		[SORT_ADDED_NEW] = "medialist_sort_added_new", [SORT_ADDED_OLD] = "medialist_sort_added_old",
 		[SORT_YEAR_UP] = "medialist_sort_year_up",	   [SORT_YEAR_DOWN] = "medialist_sort_year_down",
+		[SORT_ARTIST_AZ] = "medialist_sort_artist_az", [SORT_ARTIST_ZA] = "medialist_sort_artist_za",
 	};
-	int n = sort_can_year(p->kind, p->filter) ? SORT_CHOICES : SORT_YEAR_UP;
+	int n = 0;
 	popover_item_t items[SORT_CHOICES];
-	for (int i = 0; i < n; i++) {
-		items[i] = (popover_item_t){labels[i], sort_picked, (void *)(intptr_t)i, i == (int)current};
+	/* Album-artist choices first; enum values remain stable for callers. */
+	if (sort_can_artist(p->kind, p->filter)) {
+		items[n++] = (popover_item_t){labels[SORT_ARTIST_AZ], sort_picked, (void *)(intptr_t)SORT_ARTIST_AZ,
+									 current == SORT_ARTIST_AZ};
+		items[n++] = (popover_item_t){labels[SORT_ARTIST_ZA], sort_picked, (void *)(intptr_t)SORT_ARTIST_ZA,
+									 current == SORT_ARTIST_ZA};
+	}
+	items[n++] = (popover_item_t){labels[SORT_NAME_AZ], sort_picked, (void *)(intptr_t)SORT_NAME_AZ, current == SORT_NAME_AZ};
+	items[n++] = (popover_item_t){labels[SORT_NAME_ZA], sort_picked, (void *)(intptr_t)SORT_NAME_ZA, current == SORT_NAME_ZA};
+	items[n++] = (popover_item_t){labels[SORT_ADDED_NEW], sort_picked, (void *)(intptr_t)SORT_ADDED_NEW, current == SORT_ADDED_NEW};
+	items[n++] = (popover_item_t){labels[SORT_ADDED_OLD], sort_picked, (void *)(intptr_t)SORT_ADDED_OLD, current == SORT_ADDED_OLD};
+	if (sort_can_year(p->kind, p->filter)) {
+		items[n++] = (popover_item_t){labels[SORT_YEAR_UP], sort_picked, (void *)(intptr_t)SORT_YEAR_UP, current == SORT_YEAR_UP};
+		items[n++] = (popover_item_t){labels[SORT_YEAR_DOWN], sort_picked, (void *)(intptr_t)SORT_YEAR_DOWN, current == SORT_YEAR_DOWN};
 	}
 	sort_menu_panel = p;
 	popover_show(lv_event_get_current_target(e), items, n);
@@ -5227,6 +5276,7 @@ void medialist_init(gui_config_t *cfg) {
 	sort_desc_mask = (unsigned)config_get_int("library", "sort_desc", 0);
 	sort_added_mask = (unsigned)config_get_int("library", "sort_added", 0);
 	sort_year_mask = (unsigned)config_get_int("library", "sort_year", 0);
+	sort_artist_mask = (unsigned)config_get_int("library", "sort_artist", 0);
 	artist_records = config_get_int("library", "artist_records", 0) != 0;
 	load_view_settings();
 	fav_reversed = config_get_int("library", "fav_reversed", 0) != 0;
