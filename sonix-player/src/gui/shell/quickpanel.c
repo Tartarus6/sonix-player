@@ -836,8 +836,7 @@ static void play_cb(lv_event_t *e) {
 }
 
 // The control centre is an on-screen control, so its prev/next do what the
-// player's on-screen buttons do: on a podcast they seek by seconds rather than
-// changing episode, which stays with the physical side keys.
+// player's on-screen buttons do: on a podcast they seek by seconds.
 static void next_cb(lv_event_t *e) {
 	(void)e;
 	player_screen_next();

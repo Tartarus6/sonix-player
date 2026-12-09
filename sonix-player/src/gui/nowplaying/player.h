@@ -90,7 +90,7 @@ void player_output_unplugged(const char *what);
 
 // The hardware transport keys, dispatched here from the button threads.
 void player_key_play_pause(void);
-void player_key_next(void);
+void player_key_next(bool r1_side_next);
 void player_key_prev(void);
 
 // What the player's on-screen prev/next buttons do: seconds-sized skips on an

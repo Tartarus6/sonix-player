@@ -528,6 +528,7 @@ static void key_async_cb(void *user_data) {
 		}
 		break;
 	case GUI_KEY_NEXT:
+	case GUI_KEY_R1_SIDE_NEXT:
 		if (btreceiver_key(BTRECEIVER_NEXT)) {
 			return;
 		}
@@ -544,7 +545,8 @@ static void key_async_cb(void *user_data) {
 		player_key_play_pause();
 		break;
 	case GUI_KEY_NEXT:
-		player_key_next();
+	case GUI_KEY_R1_SIDE_NEXT:
+		player_key_next(key == GUI_KEY_R1_SIDE_NEXT);
 		break;
 	case GUI_KEY_PREV:
 		player_key_prev();
