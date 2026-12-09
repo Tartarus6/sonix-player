@@ -517,3 +517,9 @@ $(WAVPACK_LIB): $(CROSS_CC)
 # substituted -- otherwise make reads an object file as a makefile.
 -include $(patsubst %.opp,%.d,$(patsubst %.o,%.d,$(HOST_OBJS)))
 -include $(patsubst %.opp,%.d,$(patsubst %.o,%.d,$(TARGET_OBJS)))
+
+.PHONY: test-ota-version
+test-ota-version:
+	mkdir -p build_host
+	$(CC) -I. tools/test_ota_version.c src/system/device/ota_version.c -o build_host/test_ota_version
+	./build_host/test_ota_version
