@@ -156,13 +156,32 @@ static lv_point_t back_drag_start;
 static lv_obj_t *back_underlay;			// full-screen container on the bottom layer
 static lv_draw_buf_t *back_snapshot;	// the previous page, rendered once
 
-bool switcher_back_drag_active(void) { return back_drag_click_guard; }
+// Swipe-up from the bottom edge to go home. Same feel as swipe-back: the page
+// follows the finger, the main menu shows underneath, release past a third of
+// the height commits.
+#define HOME_DRAG_EDGE_PX 96
+#define HOME_DRAG_COMMIT_PX 10
+#define HOME_COMMIT_FRACTION 3
+#define HOME_ANIM_MS 140
+
+static bool home_dragging;
+static bool home_drag_engaged;
+static bool home_drag_click_guard;
+static bool home_anim_running;
+static lv_point_t home_drag_start;
+
+bool switcher_back_drag_active(void) { return back_drag_click_guard || home_drag_click_guard; }
 
 static bool back_stays_in_page(void);
 
 static void back_drag_click_guard_clear_cb(void *unused) {
 	(void)unused;
 	back_drag_click_guard = false;
+}
+
+static void home_drag_click_guard_clear_cb(void *unused) {
+	(void)unused;
+	home_drag_click_guard = false;
 }
 
 // The chevron belongs to the page, so it rides along with the drag (and the
@@ -323,6 +342,188 @@ void back_gesture_blocked(bool blocked) {
 	back_gesture_off = blocked;
 	if (blocked) {
 		back_dragging = false;
+		home_dragging = false;
+	}
+}
+
+static void home_btn_set_drag_offset(int32_t y) {
+	if (back_btn) {
+		lv_obj_set_style_translate_y(back_btn, y, 0);
+	}
+}
+
+static void home_underlay_build(void) {
+	back_underlay_destroy();
+
+	back_underlay = lv_obj_create(lv_layer_bottom());
+	lv_obj_set_size(back_underlay, lv_pct(100), lv_pct(100));
+	lv_obj_set_pos(back_underlay, 0, 0);
+	lv_obj_set_style_bg_color(back_underlay, theme()->screen_bg, 0);
+	lv_obj_set_style_bg_opa(back_underlay, LV_OPA_COVER, 0);
+	lv_obj_set_style_border_width(back_underlay, 0, 0);
+	lv_obj_set_style_radius(back_underlay, 0, 0);
+	lv_obj_set_style_pad_all(back_underlay, 0, 0);
+	lv_obj_set_scrollable(back_underlay, false);
+	lv_obj_set_clickable(back_underlay, false);
+
+	// Home is always the main menu. Snapshot it like the back gesture does for
+	// its target so the page slides away to reveal it.
+	lv_obj_t *target = main_menu_screen;
+	if (target) {
+		bool was_hidden = lv_obj_is_hidden(target);
+		if (was_hidden) {
+			lv_obj_set_hidden(target, false);
+		}
+		animpark_wake(target);
+		back_snapshot = lv_snapshot_take(target, LV_COLOR_FORMAT_RGB565);
+		if (was_hidden) {
+			lv_obj_set_hidden(target, true);
+		}
+		if (back_snapshot) {
+			lv_obj_t *img = lv_image_create(back_underlay);
+			lv_image_set_src(img, back_snapshot);
+			lv_obj_set_pos(img, 0, 0);
+		}
+	}
+
+	// Dim the parked home screen slightly, same as the back underlay.
+	lv_obj_t *veil = lv_obj_create(back_underlay);
+	lv_obj_set_size(veil, lv_pct(100), lv_pct(100));
+	lv_obj_set_pos(veil, 0, 0);
+	lv_obj_set_style_bg_color(veil, lv_color_black(), 0);
+	lv_obj_set_style_bg_opa(veil, LV_OPA_30, 0);
+	lv_obj_set_style_border_width(veil, 0, 0);
+	lv_obj_set_style_radius(veil, 0, 0);
+	lv_obj_set_scrollable(veil, false);
+	lv_obj_set_clickable(veil, false);
+}
+
+static void home_anim_exec_cb(void *var, int32_t v) {
+	lv_obj_set_y((lv_obj_t *)var, v);
+	home_btn_set_drag_offset(v);
+}
+
+static void home_anim_commit_done_cb(lv_anim_t *a) {
+	lv_obj_t *screen = (lv_obj_t *)a->var;
+	switch_screen(main_menu_screen);
+	lv_obj_set_y(screen, 0);
+	home_btn_set_drag_offset(0);
+	back_underlay_destroy();
+	home_anim_running = false;
+	back_btn_sync_visibility();
+}
+
+static void home_anim_cancel_done_cb(lv_anim_t *a) {
+	(void)a;
+	home_btn_set_drag_offset(0);
+	back_underlay_destroy();
+	home_anim_running = false;
+	back_btn_sync_visibility();
+}
+
+static void home_drag_cb(lv_event_t *e) {
+	if (back_gesture_off) {
+		return;
+	}
+
+	lv_event_code_t code = lv_event_get_code(e);
+
+	lv_indev_t *indev = lv_indev_active();
+	if (!indev) {
+		return;
+	}
+
+	if (code == LV_EVENT_PRESSED) {
+		if (back_anim_running || home_anim_running || player_sheet_is_open()) {
+			return;
+		}
+		lv_obj_t *screen = lv_screen_active();
+		if (screen == main_menu_screen || screen == libraryscan_screen || screen == audiobookscan_screen) {
+			return;
+		}
+		lv_point_t point;
+		lv_indev_get_point(indev, &point);
+		int screen_h = lv_obj_get_height(screen);
+		// The Music page reserves a bottom-edge swipe for Cover Flow when it is
+		// enabled, and back-swipe already reaches home from there.
+		if (screen == music_screen && coverflow_enabled()) {
+			return;
+		}
+		// Only a swipe that starts at the bottom edge counts -- otherwise it
+		// would fight normal vertical scrolling.
+		if (point.y < screen_h - HOME_DRAG_EDGE_PX) {
+			return;
+		}
+		home_drag_start = point;
+		home_dragging = true;
+		home_drag_engaged = false;
+		return;
+	}
+
+	if (!home_dragging) {
+		return;
+	}
+
+	lv_point_t point;
+	lv_indev_get_point(indev, &point);
+	int dy = point.y - home_drag_start.y;
+	int dx = point.x - home_drag_start.x;
+
+	if (code == LV_EVENT_PRESSING) {
+		if (!home_drag_engaged) {
+			if (lv_indev_get_scroll_obj(indev)) {
+				home_dragging = false;
+				return;
+			}
+			// Decisively horizontal -> let the back gesture own it.
+			if (LV_ABS(dx) >= BACK_DRAG_COMMIT_PX && LV_ABS(dx) > LV_ABS(dy)) {
+				home_dragging = false;
+				return;
+			}
+			// Only commit on a clear upward swipe.
+			if (dy > -HOME_DRAG_COMMIT_PX || LV_ABS(dy) < 2 * LV_ABS(dx)) {
+				// A clear downward pull is just not our gesture.
+				if (dy >= HOME_DRAG_COMMIT_PX && LV_ABS(dy) > LV_ABS(dx)) {
+					home_dragging = false;
+				}
+				return;
+			}
+			home_drag_engaged = true;
+			home_drag_click_guard = true;
+			back_dragging = false; // this press is a home drag, not a back drag
+			home_underlay_build();
+		}
+
+		int y = dy < 0 ? dy : 0;
+		lv_obj_set_y(lv_screen_active(), y);
+		home_btn_set_drag_offset(y);
+		return;
+	}
+
+	if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+		home_dragging = false;
+		if (!home_drag_engaged) {
+			return;
+		}
+		home_drag_engaged = false;
+
+		lv_obj_t *screen = lv_screen_active();
+		int height = lv_obj_get_height(screen);
+		int from = dy < 0 ? dy : 0;
+		bool go = -dy > height / HOME_COMMIT_FRACTION;
+
+		home_anim_running = true;
+		lv_anim_t a;
+		lv_anim_init(&a);
+		lv_anim_set_var(&a, screen);
+		lv_anim_set_exec_cb(&a, home_anim_exec_cb);
+		lv_anim_set_values(&a, from, go ? -height : 0);
+		lv_anim_set_duration(&a, HOME_ANIM_MS);
+		lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+		lv_anim_set_completed_cb(&a, go ? home_anim_commit_done_cb : home_anim_cancel_done_cb);
+		lv_anim_start(&a);
+
+		lv_async_call(home_drag_click_guard_clear_cb, NULL);
 	}
 }
 
@@ -339,7 +540,7 @@ static void back_drag_cb(lv_event_t *e) {
 	}
 
 	if (code == LV_EVENT_PRESSED) {
-		if (back_anim_running || player_sheet_is_open()) {
+		if (back_anim_running || home_anim_running || player_sheet_is_open()) {
 			return; // the sheet has its own horizontal gestures
 		}
 		lv_obj_t *screen = lv_screen_active();
@@ -385,6 +586,7 @@ static void back_drag_cb(lv_event_t *e) {
 			}
 			back_drag_engaged = true;
 			back_drag_click_guard = true;
+			home_dragging = false; // this press is a back drag, not a home drag
 			back_underlay_build();
 		}
 
@@ -431,6 +633,12 @@ void switcher_attach_back_gesture(lv_obj_t *obj) {
 	lv_obj_add_event_cb(obj, back_drag_cb, LV_EVENT_PRESSING, NULL);
 	lv_obj_add_event_cb(obj, back_drag_cb, LV_EVENT_RELEASED, NULL);
 	lv_obj_add_event_cb(obj, back_drag_cb, LV_EVENT_PRESS_LOST, NULL);
+
+	// Bottom-edge swipe up goes home (main menu), mirroring back-swipe.
+	lv_obj_add_event_cb(obj, home_drag_cb, LV_EVENT_PRESSED, NULL);
+	lv_obj_add_event_cb(obj, home_drag_cb, LV_EVENT_PRESSING, NULL);
+	lv_obj_add_event_cb(obj, home_drag_cb, LV_EVENT_RELEASED, NULL);
+	lv_obj_add_event_cb(obj, home_drag_cb, LV_EVENT_PRESS_LOST, NULL);
 }
 
 void switch_screen(lv_obj_t *target_screen) {
@@ -747,6 +955,7 @@ void back_btn_sync_visibility(void) {
 	if (page_has_no_chevron(lv_screen_active())) {
 		lv_obj_set_hidden(back_btn, true);
 		lv_obj_set_style_translate_x(back_btn, 0, 0);
+		lv_obj_set_style_translate_y(back_btn, 0, 0);
 	} else {
 		lv_obj_set_hidden(back_btn, false);
 	}

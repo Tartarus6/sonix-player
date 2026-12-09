@@ -12,11 +12,12 @@ void switch_screen_return_to(lv_obj_t *target_screen); // discard newer history 
 // Attach the iOS-style interactive swipe-back to a page surface (a screen or
 // a scrollable list/container that swallows presses): the page follows the
 // finger rightward, showing the previous page underneath.
+// Also attaches a bottom-edge swipe-up gesture that goes to the main menu.
 void switcher_attach_back_gesture(lv_obj_t *screen);
 
-// True during (and for the tap at the end of) a swipe-back drag. Click
-// handlers check it, so the release of a drag doesn't also activate the row
-// or button it happens to land on -- the same contract as
+// True during (and for the tap at the end of) a swipe-back or home-swipe
+// drag. Click handlers check it, so the release of a drag doesn't also
+// activate the row or button it happens to land on -- the same contract as
 // player_sheet_drag_active().
 bool switcher_back_drag_active(void);
 void back_btn_cb(lv_event_t *e);
