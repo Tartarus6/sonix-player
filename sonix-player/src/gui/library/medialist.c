@@ -3,6 +3,7 @@
 #include <limits.h>
 
 #include "src/system/library/playlists.h"
+#include "src/system/library/library.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,7 @@
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/nowplaying/trackmenu.h"
+#include "src/gui/shell/listfilter.h"
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
 #include "src/system/playback/device_state.h"
@@ -278,6 +280,10 @@ typedef struct {
 	// It is what lets the ellipsis offer to take a track out of the list it is
 	// looking at, rather than to put it into another one.
 	char playlist[NAME_MAX + 1];
+
+	// Text filter (UI)
+	listfilter_t listfilter;
+	char filter_query[256];
 
 	// Which list is loaded (kind|filter|value) and where it was scrolled to,
 	// so reopening the same list puts the user back where they were.
@@ -3662,6 +3668,38 @@ static void sel_blur_round_cb(lv_event_t *e) {
 	}
 }
 
+static void window_update(panel_t *p);
+static int body_height(const panel_t *p);
+
+static void filter_on_change_cb(const char *query, void *user) {
+	panel_t *p = user;
+	if (!p) return;
+	snprintf(p->filter_query, sizeof(p->filter_query), "%s", query ? query : "");
+	if (p->ix) {
+		library_index_close(p->ix);
+		p->ix = NULL;
+	}
+	library_order_t order = p->list_order;
+	bool desc = p->list_desc;
+	// Recompute order/desc as in medialist_open? Keep simple: use stored order/desc
+	p->ix = library_index_open_filtered(p->kind, p->filter, p->filter_value, p->filter_query[0] ? p->filter_query : NULL, order, desc);
+	p->count = library_index_count(p->ix);
+	p->window_first = -1;
+	if (p->is_tracks && p->track_no) {
+		free(p->track_no);
+		p->track_no = NULL;
+	}
+	// Reset scroll
+	if (p->list) lv_obj_scroll_to_y(p->list, 0, LV_ANIM_OFF);
+	if (p->count == 0) {
+		lv_obj_set_hidden(p->empty, false);
+	} else {
+		lv_obj_set_hidden(p->empty, true);
+	}
+	lv_obj_set_height(p->body, body_height(p));
+	window_update(p);
+}
+
 static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_base) {
 	p->cfg = cfg;
 	p->is_tracks = is_tracks;
@@ -3831,6 +3869,14 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 	lv_obj_set_hidden(p->sel_fav_btn, true);
 	lv_obj_set_hidden(p->sel_add_btn, true);
 	lv_obj_set_hidden(p->sel_close_btn, true);
+
+	// Filter widget
+	listfilter_create(&p->listfilter, p->screen, width, 48);
+	lv_obj_align(p->listfilter.container, LV_ALIGN_TOP_LEFT, cfg->padding, content_top + 4);
+	p->listfilter.on_change = filter_on_change_cb;
+	p->listfilter.user = p;
+	p->filter_query[0] = 0;
+	lv_obj_set_hidden(p->listfilter.container, true);
 
 	p->empty = lv_label_create(p->list);
 	lv_label_set_text(p->empty, tr("library_empty_note"));
@@ -5002,6 +5048,25 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 	reorder_stop(p);
 	selection_stop(p);
 
+	// Filter visibility
+	p->filter_query[0] = 0;
+	listfilter_set(&p->listfilter, "");
+	bool show_filter = !p->from_paths && (kind != LIBRARY_LIST_PLAYLIST || filter != LIBRARY_FILTER_NONE);
+	// allow filter on most lists except path-based playlists view
+	if (p->from_paths) show_filter = false;
+	{
+		int ct = settingsrow_content_top(p->cfg);
+		if (show_filter) {
+			lv_obj_set_hidden(p->listfilter.container, false);
+			lv_obj_set_y(p->list, ct + 56);
+			lv_obj_set_height(p->list, p->cfg->screen_height - (ct + 56));
+		} else {
+			lv_obj_set_hidden(p->listfilter.container, true);
+			lv_obj_set_y(p->list, ct);
+			lv_obj_set_height(p->list, p->cfg->screen_height - ct);
+		}
+	}
+
 	show_corner(p->reorder_btn, want_reorder);
 	show_corner(p->album_btn, want_album);
 	show_corner(p->play_btn, want_play);
@@ -5065,7 +5130,7 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 	p->from_paths = false;
 	p->list_order = order;
 	p->list_desc = desc;
-	p->ix = library_index_open(kind, filter, filter_value, order, desc);
+	p->ix = library_index_open_filtered(kind, filter, filter_value, p->filter_query[0] ? p->filter_query : NULL, order, desc);
 	p->count = library_index_count(p->ix);
 
 	// One album: the head, when it is on, and the disc headings.

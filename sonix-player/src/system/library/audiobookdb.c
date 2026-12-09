@@ -1,5 +1,6 @@
 #define _GNU_SOURCE 1 // strcasestr
 #include "audiobookdb.h"
+#include "listmatch.h"
 
 #include "src/system/decode/mp4.h"
 #include "src/system/library/id3chap.h"
@@ -291,6 +292,10 @@ static void order_clause(char *out, size_t size, audiobook_order_t order, bool d
 }
 
 audiobookdb_index_t *audiobookdb_index_open(audiobook_list_t kind, const char *value, audiobook_order_t order, bool desc) {
+	return audiobookdb_index_open_ex(kind, value, NULL, order, desc);
+}
+
+audiobookdb_index_t *audiobookdb_index_open_ex(audiobook_list_t kind, const char *value, const char *query, audiobook_order_t order, bool desc) {
 	struct audiobookdb_index *ix = calloc(1, sizeof(*ix));
 	if (!ix) {
 		return NULL;
@@ -298,36 +303,60 @@ audiobookdb_index_t *audiobookdb_index_open(audiobook_list_t kind, const char *v
 	ix->with_part = kind == AUDIOBOOK_LIST_SERIES;
 
 	char orderby[160];
-	char sql[640];
+	char sql[800];
+	char pattern[512];
+	bool has_q = false;
+	if (query && query[0]) {
+		has_q = listmatch_build_step1_like(query, pattern, sizeof(pattern));
+	}
 	switch (kind) {
 	case AUDIOBOOK_LIST_FINISHED:
-		// The join keeps a book that has left the card out of the list without
-		// deleting the fact that it was finished: put the file back and it is
-		// there again.
 		order_clause(orderby, sizeof(orderby), order, desc, "f.finished_at");
-		snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t JOIN AUDIOBOOK_FINISHED f ON f.path = t.path ORDER BY %s", orderby);
+		if (has_q) {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t JOIN AUDIOBOOK_FINISHED f ON f.path = t.path WHERE foldcase(t.name) LIKE ? ESCAPE '\\\\' ORDER BY %s", orderby);
+		} else {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t JOIN AUDIOBOOK_FINISHED f ON f.path = t.path ORDER BY %s", orderby);
+		}
 		break;
 	case AUDIOBOOK_LIST_CONTINUE:
-		// Listened to, and left somewhere past the start of the first file: a
-		// book finished goes back to that start, and so leaves this list.
 		order_clause(orderby, sizeof(orderby), order, desc, "t.added");
-		snprintf(sql, sizeof(sql),
-				 "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.last_played > 0 AND t.resume_file IS NOT NULL AND"
-				 " (t.resume_pos > 1 OR t.resume_file != COALESCE((SELECT p.path FROM AUDIOBOOK_PARTS p"
-				 " WHERE p.book = t.path ORDER BY p.idx LIMIT 1), t.path)) ORDER BY %s",
-				 orderby);
+		if (has_q) {
+			snprintf(sql, sizeof(sql),
+					 "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.last_played > 0 AND t.resume_file IS NOT NULL AND"
+					 " (t.resume_pos > 1 OR t.resume_file != COALESCE((SELECT p.path FROM AUDIOBOOK_PARTS p"
+					 " WHERE p.book = t.path ORDER BY p.idx LIMIT 1), t.path)) AND foldcase(t.name) LIKE ? ESCAPE '\\\\' ORDER BY %s",
+					 orderby);
+		} else {
+			snprintf(sql, sizeof(sql),
+					 "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.last_played > 0 AND t.resume_file IS NOT NULL AND"
+					 " (t.resume_pos > 1 OR t.resume_file != COALESCE((SELECT p.path FROM AUDIOBOOK_PARTS p"
+					 " WHERE p.book = t.path ORDER BY p.idx LIMIT 1), t.path)) ORDER BY %s",
+					 orderby);
+		}
 		break;
 	case AUDIOBOOK_LIST_AUTHOR:
 		order_clause(orderby, sizeof(orderby), order, desc, "t.added");
-		snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.author = ?1 COLLATE NOCASE ORDER BY %s", orderby);
+		if (has_q) {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.author = ?1 COLLATE NOCASE AND foldcase(t.name) LIKE ?2 ESCAPE '\\\\' ORDER BY %s", orderby);
+		} else {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.author = ?1 COLLATE NOCASE ORDER BY %s", orderby);
+		}
 		break;
 	case AUDIOBOOK_LIST_SERIES:
 		order_clause(orderby, sizeof(orderby), order, desc, "t.added");
-		snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.series = ?1 COLLATE NOCASE ORDER BY %s", orderby);
+		if (has_q) {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.series = ?1 COLLATE NOCASE AND foldcase(t.name) LIKE ?2 ESCAPE '\\\\' ORDER BY %s", orderby);
+		} else {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.series = ?1 COLLATE NOCASE ORDER BY %s", orderby);
+		}
 		break;
 	default:
 		order_clause(orderby, sizeof(orderby), order, desc, "t.added");
-		snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t ORDER BY %s", orderby);
+		if (has_q) {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE foldcase(t.name) LIKE ? ESCAPE '\\\\' ORDER BY %s", orderby);
+		} else {
+			snprintf(sql, sizeof(sql), "SELECT t.rowid FROM AUDIOBOOK_TABLE t ORDER BY %s", orderby);
+		}
 		break;
 	}
 
@@ -339,6 +368,13 @@ audiobookdb_index_t *audiobookdb_index_open(audiobook_list_t kind, const char *v
 	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
 		if (kind == AUDIOBOOK_LIST_AUTHOR || kind == AUDIOBOOK_LIST_SERIES) {
 			sqlite3_bind_text(stmt, 1, value ? value : "", -1, SQLITE_TRANSIENT);
+			if (has_q) {
+				sqlite3_bind_text(stmt, 2, pattern, -1, SQLITE_TRANSIENT);
+			}
+		} else {
+			if (has_q) {
+				sqlite3_bind_text(stmt, 1, pattern, -1, SQLITE_TRANSIENT);
+			}
 		}
 		while (sqlite3_step(stmt) == SQLITE_ROW) {
 			if (ix->count == capacity) {
@@ -357,6 +393,7 @@ audiobookdb_index_t *audiobookdb_index_open(audiobook_list_t kind, const char *v
 	pthread_mutex_unlock(&db_lock);
 	return ix;
 }
+
 
 void audiobookdb_index_close(audiobookdb_index_t *ix) {
 	if (!ix) {

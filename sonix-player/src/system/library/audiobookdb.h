@@ -90,6 +90,7 @@ typedef struct audiobookdb_index audiobookdb_index_t;
 // `value` is the author or the series for the two filtered lists, ignored for
 // the others. NULL when the list cannot be built.
 audiobookdb_index_t *audiobookdb_index_open(audiobook_list_t kind, const char *value, audiobook_order_t order, bool desc);
+audiobookdb_index_t *audiobookdb_index_open_ex(audiobook_list_t kind, const char *value, const char *query, audiobook_order_t order, bool desc);
 void audiobookdb_index_close(audiobookdb_index_t *ix);
 
 int audiobookdb_index_count(const audiobookdb_index_t *ix);

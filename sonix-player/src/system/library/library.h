@@ -534,6 +534,8 @@ typedef struct library_index library_index_t;
 // Builds a handle over the same list library_for_each_ordered() would stream.
 // `desc` reads the list backwards without asking the database for a second
 // sort. NULL when the list cannot be built.
+library_index_t *library_index_open_filtered(library_list_t kind, library_filter_t filter, const char *value,
+											 const char *query, library_order_t order, bool desc);
 library_index_t *library_index_open(library_list_t kind, library_filter_t filter, const char *value,
 									library_order_t order, bool desc);
 void library_index_close(library_index_t *ix);
