@@ -192,6 +192,8 @@ typedef struct {
 	lv_obj_t *label;
 	lv_obj_t *detail;	// the line under the title: the badge and the artist
 	lv_obj_t *quality;	// ...the badge, on track rows; NULL elsewhere
+	lv_obj_t *format;	// ...what the file is, in the colour the LED shows for its rate; NULL elsewhere
+	lv_obj_t *spec;		// ...its bit depth and rate, and its bitrate; NULL elsewhere
 	lv_obj_t *artist;	// ...and the artist, where "Show artist" asks for it
 	lv_obj_t *duration; // the track's length, before the menu; NULL on name rows
 	lv_obj_t *menu_btn; // the ellipsis on track rows; NULL on name lists
@@ -406,10 +408,11 @@ static bool artist_records;
 // with a dozen albums is a dozen rows this way and four hundred the other.
 static bool album_view = true;
 
-// Whether a track row wears its quality badge. Off by default: it is one more
-// thing on every row, and a library of mp3s would wear the same badge all the
-// way down.
+// Whether a track row says what its file is. Off by default: it is one more
+// thing on every row, and a library of mp3s would say the same all the way
+// down. What it says is up to quality_parts (MEDIALIST_QUALITY_*).
 static bool quality_badges;
+static int quality_parts;
 
 // "Go to the current track": the five lists the Music page opens start at the
 // row of whatever is playing. Off by default.
@@ -443,6 +446,12 @@ static void load_view_settings(void) {
 	view_settings_loaded = true;
 	album_view = config_get_int("library", "album_view", 1) != 0;
 	quality_badges = config_get_int("library", "quality_badges", 0) != 0;
+	// Whoever had the badges on before there was a choice keeps the icon they
+	// had; anyone else starts with the format and the bitrate.
+	quality_parts = (int)config_get_int("library", "quality_parts", quality_badges ? MEDIALIST_QUALITY_ICON : MEDIALIST_QUALITY_FORMAT | MEDIALIST_QUALITY_DETAILS) & MEDIALIST_QUALITY_ALL;
+	if (quality_parts == 0) {
+		quality_parts = MEDIALIST_QUALITY_FORMAT | MEDIALIST_QUALITY_DETAILS;
+	}
 	show_artist = config_get_int("library", "show_artist", 0) != 0;
 	go_to_current = config_get_int("library", "go_to_current", 0) != 0;
 	album_head = config_get_int("library", "album_head", 0) != 0;
@@ -489,6 +498,11 @@ void medialist_set_allow_delete(bool on) {
 bool medialist_quality_badges(void) {
 	load_view_settings();
 	return quality_badges;
+}
+
+int medialist_quality_parts(void) {
+	load_view_settings();
+	return quality_parts;
 }
 
 static bool sort_is_desc(library_list_t kind) { return (sort_desc_mask & (1u << (unsigned)kind)) != 0; }
@@ -1047,42 +1061,111 @@ void medialist_notify_now_playing(void) {
 	panel_refresh_playmarks(&panel_tracks);
 }
 
-// The badge a track wears, or nothing at all when the setting is off, the row
-// is not a track, or the index never learned what the file holds.
+// The colour the LED lights for a rate, as HiBy's manual lists it: yellow up to
+// 48 kHz, cyan up to 192, orange above, white for DSD. On the light theme each
+// is a darker shade of the same hue, and DSD a dark grey, so it can be read
+// on white. Unknown rate: the quiet text colour.
+static lv_color_t led_colour(const library_track_audio_t *a) {
+	bool dark = theme()->dark;
+	if (a->dsd || a->rate >= 2822400) {
+		return lv_color_hex(dark ? 0xF2F4F6 : 0x3D4450);
+	}
+	if (a->rate <= 0) {
+		return theme()->text_secondary;
+	}
+	if (a->rate > 192000) {
+		return lv_color_hex(dark ? 0xFF8A1F : 0xC25400);
+	}
+	if (a->rate > 48000) {
+		return lv_color_hex(dark ? 0x2ED3D6 : 0x00838A);
+	}
+	return lv_color_hex(dark ? 0xF5D000 : 0x8F7200);
+}
+
+// A rate in kHz with its tenth when it has one: 44.1, 48, 352.8.
+static void khz_text(int rate, char *out, size_t size) {
+	if (rate % 1000 == 0) {
+		snprintf(out, size, "%d", rate / 1000);
+	} else {
+		snprintf(out, size, "%d.%d", rate / 1000, rate % 1000 / 100);
+	}
+}
+
+// The number that says how good a file is, which is not the same number for
+// every kind: "24/96" for a lossless file (its bitrate only says how hard it
+// was compressed), "320 kbps" for a lossy one (its bits mean nothing and its
+// rate is nearly always 44.1), "2.8 MHz" for DSD. A lossy file whose length
+// the scan could not read falls back to its rate. Empty when the index knows
+// none of it.
+static void details_text(const library_track_audio_t *a, char *out, size_t size) {
+	char khz[12];
+	out[0] = '\0';
+	if (a->dsd) {
+		if (a->rate > 0) {
+			snprintf(out, size, "%d.%d MHz", a->rate / 1000000, a->rate % 1000000 / 100000);
+		}
+	} else if (a->lossy && a->kbps > 0) {
+		snprintf(out, size, "%d kbps", a->kbps);
+	} else if (a->rate > 0) {
+		khz_text(a->rate, khz, sizeof(khz));
+		if (!a->lossy && a->bits > 0) {
+			snprintf(out, size, "%d/%s", a->bits, khz);
+		} else {
+			snprintf(out, size, "%s kHz", khz);
+		}
+	}
+}
+
+// What a track's file is, under its title: the badge, the format and the
+// numbers, each as the setting asks. Nothing at all when the setting is off,
+// the row is not a track, or the index never learned what the file holds.
 static void row_update_quality(panel_t *p, row_t *row, const char *path) {
+	(void)p;
 	if (!row->quality) {
 		return;
 	}
-	if (!quality_badges || !path || !path[0]) {
-		lv_obj_set_hidden(row->quality, true);
-		return;
-	}
+	library_track_audio_t a;
+	bool known = quality_badges && library_track_audio(path, &a);
 
 	const lv_image_dsc_t *icon = NULL;
-	switch (library_track_quality(path, NULL, NULL)) {
-	case LIBRARY_QUALITY_LOSSY:
-		icon = &icon_quality_lossy;
-		break;
-	case LIBRARY_QUALITY_CD:
-		icon = &icon_quality_cd;
-		break;
-	case LIBRARY_QUALITY_HIFI:
-		icon = &icon_quality_hifi;
-		break;
-	case LIBRARY_QUALITY_DSD:
-		icon = &icon_quality_dsd;
-		break;
-	default:
-		break;
+	if (known && (quality_parts & MEDIALIST_QUALITY_ICON)) {
+		switch (a.quality) {
+		case LIBRARY_QUALITY_LOSSY:
+			icon = &icon_quality_lossy;
+			break;
+		case LIBRARY_QUALITY_CD:
+			icon = &icon_quality_cd;
+			break;
+		case LIBRARY_QUALITY_HIFI:
+			icon = &icon_quality_hifi;
+			break;
+		case LIBRARY_QUALITY_DSD:
+			icon = &icon_quality_dsd;
+			break;
+		default:
+			break;
+		}
 	}
-	(void)p;
+	if (icon) {
+		lv_image_set_src(row->quality, icon);
+	}
+	lv_obj_set_hidden(row->quality, icon == NULL);
 
-	if (!icon) {
-		lv_obj_set_hidden(row->quality, true);
-		return;
+	bool format = known && (quality_parts & MEDIALIST_QUALITY_FORMAT) && a.format[0];
+	if (format) {
+		lv_color_t colour = led_colour(&a);
+		lv_label_set_text(row->format, a.format);
+		lv_obj_set_style_text_color(row->format, colour, 0);
+		lv_obj_set_style_border_color(row->format, colour, 0);
 	}
-	lv_image_set_src(row->quality, icon);
-	lv_obj_set_hidden(row->quality, false);
+	lv_obj_set_hidden(row->format, !format);
+
+	char spec[24] = "";
+	if (known && (quality_parts & MEDIALIST_QUALITY_DETAILS)) {
+		details_text(&a, spec, sizeof(spec));
+	}
+	lv_label_set_text(row->spec, spec);
+	lv_obj_set_hidden(row->spec, spec[0] == '\0');
 }
 
 // The track's length beside the menu, as the scan stored it. Hidden when the
@@ -1148,7 +1231,7 @@ static void row_update_detail(panel_t *p, row_t *row, int index, const char *pat
 		lv_obj_set_hidden(row->artist, true);
 	}
 
-	bool badge = row->quality && !lv_obj_is_hidden(row->quality);
+	bool badge = row->quality && (!lv_obj_is_hidden(row->quality) || !lv_obj_is_hidden(row->format) || !lv_obj_is_hidden(row->spec));
 	if (badge || artist) {
 		lv_obj_set_hidden(row->detail, false);
 	} else {
@@ -2010,26 +2093,23 @@ static void rebind_all_panels(void) {
 	}
 }
 
-void medialist_set_quality_badges(bool on) {
+static void rebind_all_panels(void);
+
+void medialist_set_quality(bool on, int parts) {
 	load_view_settings();
-	if (quality_badges == on) {
+	if (quality_badges == on && quality_parts == parts) {
 		return;
 	}
 	quality_badges = on;
+	quality_parts = parts;
 	config_set_int("library", "quality_badges", on ? 1 : 0);
+	config_set_int("library", "quality_parts", parts);
 	config_save();
-
 	// The rows already bound were bound with the old answer, and row_bind()
-	// leaves a row whose index has not moved alone. Forgetting their indices is
-	// what makes the switch show on the list behind the settings page instead
-	// of at the next list opened.
-	if (!panel_tracks.rows[0].button) {
-		return;
-	}
-	for (int i = 0; i < ROW_POOL; i++) {
-		panel_tracks.rows[i].index = -1;
-	}
-	window_update(&panel_tracks);
+	// leaves a row whose index has not moved alone. Binding them again is what
+	// makes the switch show on the list behind the settings page instead of at
+	// the next list opened.
+	rebind_all_panels();
 }
 
 bool medialist_show_artist(void) {
@@ -2041,8 +2121,6 @@ int medialist_artist_lists(void) {
 	load_view_settings();
 	return artist_lists;
 }
-
-static void rebind_all_panels(void);
 
 void medialist_set_show_artist(bool on, int lists) {
 	load_view_settings();
@@ -3923,10 +4001,28 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 		// Only track rows have a quality to show: an album or an artist is not
 		// one recording.
 		row->quality = NULL;
+		row->format = NULL;
+		row->spec = NULL;
 		if (is_tracks) {
 			row->quality = lv_image_create(row->detail);
 			lv_obj_set_hidden(row->quality, true);
 			lv_obj_set_clickable(row->quality, false);
+
+			// The format in a thin outline of its colour, like a tag.
+			row->format = lv_label_create(row->detail);
+			lv_obj_set_style_text_font(row->format, &font_ui_16, 0);
+			lv_obj_set_style_border_width(row->format, 2, 0);
+			lv_obj_set_style_radius(row->format, 5, 0);
+			lv_obj_set_style_pad_hor(row->format, 5, 0);
+			lv_obj_set_style_pad_ver(row->format, 1, 0);
+			lv_obj_set_hidden(row->format, true);
+			lv_obj_set_clickable(row->format, false);
+
+			row->spec = lv_label_create(row->detail);
+			lv_obj_add_style(row->spec, &theme_style_text, 0);
+			lv_obj_set_style_text_font(row->spec, &font_ui_18, 0);
+			lv_obj_set_hidden(row->spec, true);
+			lv_obj_set_clickable(row->spec, false);
 		}
 
 		// One line like the title, cut with dots, in the quieter colour.
@@ -5277,6 +5373,8 @@ void medialist_init(gui_config_t *cfg) {
 	power_pause_in_standby(index_timer);
 	theme_register_refresh(index_theme_refresh);
 	theme_register_refresh(head_theme_refresh);
+	// The format tags are painted per row, in a shade that depends on the theme.
+	theme_register_refresh(rebind_all_panels);
 }
 
 // ---------------------------------------------------------------------------
