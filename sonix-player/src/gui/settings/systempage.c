@@ -10,6 +10,7 @@
 #include "src/gui/shell/easteregg.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/settings/fwupdate.h"
+#include "src/gui/settings/modulespage.h"
 #include "src/gui/settings/settings.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -295,10 +296,12 @@ void systempage_init(gui_config_t *cfg) {
 	// system-info.json was read at startup, before the display: the simulator
 	// sizes its window from the model named in it.
 	build_sysinfo_page(cfg);
+	modulespage_init(cfg);
 
 	lv_obj_t *container = settingsrow_page(systempage_screen, cfg, "system");
 
 	settingsrow_add(container, "system_about", NULL, switch_screen_cb, sysinfo_screen);
+	settingsrow_add(container, "system_modules", NULL, switch_screen_cb, modulespage_screen);
 	// Actions, not pages: settingsrow_action leaves off the chevron.
 	settingsrow_action(container, "system_update_firmware", firmware_clicked_cb, NULL);
 	settingsrow_action(container, "system_factory_reset", factory_clicked_cb, NULL);
