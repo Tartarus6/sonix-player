@@ -72,6 +72,9 @@
 #include "src/system/net/webcgi.h"
 #include "src/system/net/wifi.h"
 
+#include "src/system/modules/module_registry.h"
+#include "src/gui/shell/gui.h"
+
 
 static volatile sig_atomic_t running = 1;
 
@@ -1955,6 +1958,22 @@ int main(int argc, char **argv) {
 	// the update file's name, the converter's name and the serial number.
 	sysinfo_load();
 
+	/* Built-in module registry (Stage 1, compiled-in only). R1 / R3 Pro II. */
+	{
+		static sonix_host_t host;
+		const sysinfo_model_t *model = sysinfo_model();
+		host.api_major = SONIX_MODULE_API_MAJOR;
+		host.api_minor = SONIX_MODULE_API_MINOR;
+		host.device_caps = SONIX_CAP_WIFI | SONIX_CAP_BT | SONIX_CAP_USB | SONIX_CAP_STORAGE | SONIX_CAP_AUDIO;
+		host.device_name = model ? model->name : sysinfo_device_name();
+		host.post = gui_post;
+		host.config_get = config_get;
+		host.config_get_bool = config_get_bool;
+		host.config_set_bool = config_set_bool;
+		host.config_save = config_save;
+		module_registry_init(&host);
+	}
+
 	// The streaming services' application keys, and Qobuz with them. Before
 	// the GUI builds its pages, because the Qobuz page is drawn one way or
 	// the other depending on whether the keys are there.
@@ -2221,6 +2240,7 @@ int main(int argc, char **argv) {
 	sleeptimer_init();
 
 	gui_init(&gui_cfg);
+	module_registry_start();
 
 	// Following what is played, for the play counts and the scrobblers. Its
 	// own timer, so it runs whichever settings pages are built.
