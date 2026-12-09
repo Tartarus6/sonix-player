@@ -16,6 +16,9 @@ extern lv_obj_t *audiobookcontrols_screen;
 extern lv_obj_t *audiobookscan_screen;
 
 void audiobooks_init(gui_config_t *cfg);
+bool audiobook_option_visible(const char *id);
+void audiobook_option_set_visible(const char *id, bool visible);
+void audiobook_rebuild_tiles(void);
 
 // Starts `book` (a file, or a folder book's folder) in `file` at `seconds`,
 // and writes that as where the book stands. The player is left as it is: the

@@ -240,6 +240,39 @@ const lv_image_dsc_t *music_tile_icon(music_tile_t tile) {
 	return tile >= 0 && tile < MUSIC_TILE_COUNT ? TILES[tile].entry.icon : NULL;
 }
 
+int music_tile_count(void) { return MUSIC_TILE_COUNT; }
+
+const char *music_tile_id(int idx) {
+	return (idx >= 0 && idx < MUSIC_TILE_COUNT) ? TILES[idx].id : NULL;
+}
+
+const char *music_tile_label(int idx) {
+	return (idx >= 0 && idx < MUSIC_TILE_COUNT) ? TILES[idx].entry.label : NULL;
+}
+
+bool music_tile_visible(int idx) {
+	order_load();
+	return idx >= 0 && idx < MUSIC_TILE_COUNT && listed(in_use, in_use_n, (music_tile_t)idx);
+}
+
+bool music_set_tile_visible(int idx, bool visible) {
+	order_load();
+	if (idx < 0 || idx >= MUSIC_TILE_COUNT) return false;
+	bool now = listed(in_use, in_use_n, (music_tile_t)idx);
+	if (visible == now) return true;
+	if (visible) {
+		/* restore to end of visible list */
+		list_remove(hidden, &hidden_n, (music_tile_t)idx);
+		if (!listed(in_use, in_use_n, (music_tile_t)idx)) in_use[in_use_n++] = (music_tile_t)idx;
+	} else {
+		if (in_use_n <= 1) return false; /* never empty */
+		list_remove(in_use, &in_use_n, (music_tile_t)idx);
+		if (!listed(hidden, hidden_n, (music_tile_t)idx)) hidden[hidden_n++] = (music_tile_t)idx;
+	}
+	order_changed();
+	return true;
+}
+
 void music_rebuild_tiles(void) {
 	if (!tile_grid || !grid_cfg) {
 		return;
