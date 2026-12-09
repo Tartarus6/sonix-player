@@ -25,6 +25,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
 #include "src/system/streaming/radio.h"
+#include "src/system/modules/module_registry.h"
 #include "src/system/net/wifi.h"
 
 lv_obj_t *radiopage_screen;
@@ -1371,7 +1372,9 @@ static void build_search_page(gui_config_t *cfg) {
 void radiopage_init(gui_config_t *cfg) {
 	g_cfg = cfg;
 
-	radio_init();
+	if (module_registry_is_enabled("com.sonix.radio")) {
+		radio_init();
+	}
 
 	hub_container = settingsrow_page(radiopage_screen, cfg, "radio");
 	settingsrow_title_corner_slots(settingsrow_page_title(radiopage_screen), cfg, 3);

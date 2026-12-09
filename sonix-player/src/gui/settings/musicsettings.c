@@ -20,6 +20,7 @@
 #include "src/gui/settings/artistexceptions.h"
 #include "src/gui/settings/lastfmsettings.h"
 #include "src/gui/settings/listenbrainzsettings.h"
+#include "src/system/modules/module_registry.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -1915,11 +1916,15 @@ void musicsettings_init(gui_config_t *cfg) {
 	build_nowplaying_page(cfg);
 	settingsrow_add(container, "musicsettings_now_playing", NULL, switch_screen_cb, nowplaying_screen);
 
-	lastfmsettings_init(cfg);
-	settingsrow_add(container, "lastfm", NULL, switch_screen_cb, lastfmsettings_screen());
+	if (module_registry_is_enabled("com.sonix.lastfm")) {
+		lastfmsettings_init(cfg);
+		settingsrow_add(container, "lastfm", NULL, switch_screen_cb, lastfmsettings_screen());
+	}
 
-	listenbrainzsettings_init(cfg);
-	settingsrow_add(container, "listenbrainz", NULL, switch_screen_cb, listenbrainzsettings_screen());
+	if (module_registry_is_enabled("com.sonix.listenbrainz")) {
+		listenbrainzsettings_init(cfg);
+		settingsrow_add(container, "listenbrainz", NULL, switch_screen_cb, listenbrainzsettings_screen());
+	}
 
 	settingsrow_heading(container, "musicsettings_section_playback");
 	build_playback_page(cfg);
