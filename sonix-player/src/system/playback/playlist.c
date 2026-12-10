@@ -6,6 +6,7 @@
 #include "src/system/library/library.h"
 
 #include "src/system/core/utils.h"
+#include "src/system/decode/decode.h"
 
 #include <dirent.h>
 #include <stdint.h>
@@ -236,7 +237,7 @@ bool playlist_is_playable_file(const char *name) {
 		if (has_extension(name, playable_exts[i]))
 			return true;
 	}
-	return false;
+	return decode_is_synth_name(name); // tracker modules and MIDI
 }
 
 // How many long files the cue sheets of one folder may claim between them.

@@ -34,6 +34,7 @@
 #include "src/system/db/sqlite3.h"
 #include "src/system/device/sysinfo.h"
 #include "src/system/core/utils.h"
+#include "src/system/decode/decode.h"
 #include "src/system/net/wifi.h"
 
 // ---------------------------------------------------------------------------
@@ -2134,7 +2135,7 @@ static bool browse_playable(const char *name) {
 			return true;
 		}
 	}
-	return false;
+	return decode_is_synth_name(name); // tracker modules and MIDI
 }
 
 static bool browse_add(browse_list_t *l, const char *label, const char *file, bool dir) {

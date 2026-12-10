@@ -155,6 +155,12 @@ void audio_get_progress(double *current_secs, double *total_secs);
 void audio_get_stream_info(int *sample_rate, int *channels);
 int audio_get_stream_bits(void); // source bit depth (16/24/32); 0 while unknown
 
+// The sound is this many seconds behind the position the player reports: what
+// is queued in the output device, Bluetooth's delay included. For what has to
+// follow what is heard -- a module's patterns, a MIDI file's channels -- rather
+// than what has been decoded.
+double audio_get_output_delay(void);
+
 // What is inside the file currently playing, for the format line in the player
 // and for the details page. See decode.h: a lossy format has no bit depth of
 // its own and is described by bitrate instead.

@@ -33,6 +33,7 @@
 #include "src/system/audio/eq.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/gearboy/gbdb.h"
+#include "src/system/decode/mididec.h"
 #include "src/system/input/hookclicks.h"
 #include "src/system/input/keymap.h"
 #include "src/system/core/panel.h"
@@ -869,6 +870,7 @@ static void card_databases_attach(const char *root) {
 	podcaststate_set_root(root);
 	dlna_set_root(root);
 	gbdb_set_root(root);
+	mididec_set_root(root);
 
 	// The log, from the setting rather than from a remembered flag: a flag does
 	// not survive two remove events, and a failed reopen consumes it for good.
