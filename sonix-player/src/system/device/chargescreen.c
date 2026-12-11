@@ -32,6 +32,7 @@ bool chargescreen_mark(int mark) {
 #include FT_FREETYPE_H
 
 #include "src/system/core/config.h"
+#include "src/system/device/led.h"
 #include "src/system/core/respath.h"
 #include "src/system/device/axpcharge.h"
 #include "src/system/device/bootlogo.h"
@@ -191,17 +192,20 @@ static bool cable_in(void) {
 	return in;
 }
 
+// At the brightness chosen in the power settings: the charge screen is the LED
+// a player charging overnight shows all night.
 static void led(charge_led_t state) {
+	int level = (int)config_get_int("power", "led_brightness", LED_BRIGHTNESS_HIGH);
 	switch (state) {
 	case CHARGE_LED_RED:
-		write_str(LED_PATTERN_NODE, "6");
+		led_write_pattern_at(6, level);
 		write_str(LED_RED_TRIGGER_NODE, "breathing");
 		write_str(LED_BLUE_NODE, "0");
 		break;
 	case CHARGE_LED_START:
-		write_str(LED_PATTERN_NODE, "1");
+		led_write_pattern_at(1, level);
 		write_str(LED_RED_TRIGGER_NODE, "none");
-		write_str(LED_BLUE_NODE, "50");
+		write_str(LED_BLUE_NODE, led_blue_value(level));
 		break;
 	case CHARGE_LED_OFF:
 		write_str(LED_PATTERN_NODE, "5");
