@@ -635,12 +635,30 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 
 #define LIBRARY_PLAYLIST_PREFIX "M3U_"
 
+typedef enum {
+	LIBRARY_PLAYLIST_KIND_MUSIC = 0,
+	LIBRARY_PLAYLIST_KIND_PODCAST = 1,
+} library_playlist_kind_t;
+
+typedef enum {
+	LIBRARY_PLAYLIST_ENTRY_MUSIC = 0,
+	LIBRARY_PLAYLIST_ENTRY_PODCAST = 1,
+} library_playlist_entry_kind_t;
+
 typedef struct {
 	char path[1024];
 	char title[512];
 	char artist[256];
 	long seconds; // -1 when it could not be worked out, as in M3U
 	bool present; // whether the file was on the card (see above)
+	uint8_t entry_kind;
+	long long feed_id;
+	long long episode_id;
+	char enclosure[1024];
+	char feed_title[256];
+	char image[512];
+	char feed_url[512];
+	char guid[256];
 } library_playlist_row_t;
 
 // How big one of these is: a path, a title and an artist at full length, near
@@ -658,11 +676,16 @@ bool library_playlist_exists(const char *name);
 
 // An empty playlist. False if one by that name is already there.
 bool library_playlist_create(const char *name);
+bool library_playlist_create_kind(const char *name, library_playlist_kind_t kind);
 bool library_playlist_drop(const char *name);
 
 // Fails when `new_name` is taken. Renaming to the current name succeeds and
 // does nothing.
 bool library_playlist_rename(const char *name, const char *new_name);
+
+bool library_playlist_get_kind(const char *name, library_playlist_kind_t *out);
+bool library_playlist_set_kind(const char *name, library_playlist_kind_t kind);
+int library_playlist_names_by_kind(library_playlist_kind_t kind, char ***names_out);
 
 // Appends a row, creating the playlist if it is not there.
 bool library_playlist_append(const char *name, const library_playlist_row_t *row);
