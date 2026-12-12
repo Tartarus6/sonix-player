@@ -11,7 +11,7 @@
 
 // The track lists' numbers, so the two strips are one design.
 #define BUCKETS LIBRARY_INDEX_BUCKETS
-#define BAR_WIDTH 28
+#define BAR_WIDTH AZINDEX_BAR_WIDTH
 #define HIDE_MS 2500 // no scrolling and no touch for this long: it goes
 #define HINT_MS 450	 // the big letter outstays the finger by a moment
 #define ENGAGE_PX 6	 // upward or downward movement that claims the press
@@ -33,8 +33,17 @@ struct azindex {
 	// The strip read from top to bottom -- already turned round on a Z-A list
 	// -- and the row each letter jumps to.
 	int row[BUCKETS];
+	// The row each letter really starts at, -1 where the list holds none (row[]
+	// above points those at a neighbour instead).
+	int real[BUCKETS];
 	bool enabled;
 	bool descending;
+	// Always on screen while enabled, instead of only while the list moves.
+	bool pinned;
+	// Asked for a letter the list does not hold yet (a list longer than what is
+	// loaded): called once the finger lifts, with the letter's bucket.
+	void (*missing)(int bucket);
+	int missing_slot; // the letter the finger is on, when it is one of those; -1 otherwise
 
 	uint32_t wanted_at;
 	uint32_t hint_at;
@@ -106,8 +115,10 @@ void azindex_set_rows(azindex_t *ix, const int first[LIBRARY_INDEX_BUCKETS], int
 	for (int slot = 0; slot < BUCKETS; slot++) {
 		int bucket = descending ? BUCKETS - 1 - slot : slot;
 		ix->row[slot] = first[bucket];
+		ix->real[slot] = first[bucket];
 		lv_label_set_text(ix->letters[slot], TEXT[bucket]);
 	}
+	ix->missing_slot = -1;
 
 	// A letter nothing starts with still has to answer: it lands on the first
 	// row of the next letter that does, which is where those rows would be.
@@ -128,7 +139,30 @@ void azindex_set_rows(azindex_t *ix, const int first[LIBRARY_INDEX_BUCKETS], int
 			ix->row[slot] = previous;
 		}
 	}
+	if (ix->pinned) {
+		lv_obj_set_hidden(ix->bar, false);
+		lv_obj_move_foreground(ix->bar);
+	}
 }
+
+void azindex_set_pinned(azindex_t *ix, bool pinned) {
+	if (!ix) {
+		return;
+	}
+	ix->pinned = pinned;
+	if (pinned && ix->enabled) {
+		lv_obj_set_hidden(ix->bar, false);
+		lv_obj_move_foreground(ix->bar);
+	}
+}
+
+void azindex_set_missing(azindex_t *ix, void (*missing)(int bucket)) {
+	if (ix) {
+		ix->missing = missing;
+	}
+}
+
+bool azindex_enabled(const azindex_t *ix) { return ix && ix->enabled; }
 
 static void go(azindex_t *ix, int slot) {
 	if (slot < 0) {
@@ -139,6 +173,14 @@ static void go(azindex_t *ix, int slot) {
 	}
 
 	hint_show(ix, slot); // the letter shows even where there are no rows
+
+	// A letter the list does not hold yet: its owner fetches it, once the
+	// finger lifts on it (not for every letter a slide passes over).
+	if (ix->missing && ix->real[slot] < 0) {
+		ix->missing_slot = slot;
+		return;
+	}
+	ix->missing_slot = -1;
 
 	int row = ix->row[slot];
 	if (row < 0) {
@@ -190,6 +232,11 @@ static void bar_cb(lv_event_t *e) {
 		}
 		ix->hint_at = lv_tick_get(); // from here the big letter fades out
 		ix->engaged = false;
+		if (code == LV_EVENT_RELEASED && ix->missing_slot >= 0 && ix->missing) {
+			int slot = ix->missing_slot;
+			ix->missing_slot = -1;
+			ix->missing(ix->descending ? BUCKETS - 1 - slot : slot);
+		}
 		return;
 	}
 
@@ -227,13 +274,14 @@ static void timer_cb(lv_timer_t *t) {
 	bool showing = false;
 	for (int i = 0; i < strip_count; i++) {
 		azindex_t *ix = strips[i];
-		if (!lv_obj_is_hidden(ix->bar) && lv_tick_elaps(ix->wanted_at) > HIDE_MS) {
+		if (!ix->pinned && !lv_obj_is_hidden(ix->bar) && lv_tick_elaps(ix->wanted_at) > HIDE_MS) {
 			show_bar(ix, false);
 		}
 		if (!lv_obj_is_hidden(ix->hint) && lv_tick_elaps(ix->hint_at) > HINT_MS) {
 			lv_obj_set_hidden(ix->hint, true);
 		}
-		if (!lv_obj_is_hidden(ix->bar) || !lv_obj_is_hidden(ix->hint)) {
+		// A pinned strip needs nothing of the timer: it stays as it is.
+		if ((!ix->pinned && !lv_obj_is_hidden(ix->bar)) || !lv_obj_is_hidden(ix->hint)) {
 			showing = true;
 		}
 	}
@@ -262,6 +310,7 @@ azindex_t *azindex_create(lv_obj_t *screen, gui_config_t *cfg, lv_obj_t *list, i
 	ix->list = list;
 	ix->row_pitch = row_pitch;
 	ix->jumped = jumped;
+	ix->missing_slot = -1;
 
 	int content_top = settingsrow_content_top(cfg);
 
