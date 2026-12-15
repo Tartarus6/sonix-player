@@ -900,7 +900,33 @@ void storage_card_files_recheck(void) {
 // a supervisor asks one question every few seconds: is the card device there,
 // and is the mount on it alive? If the answer is no and nobody is deliberately
 // holding the card away, it puts it back.
+//
+// The SD slot loses power in suspend (keep_power_in_suspend=0), so a card that
+// was removed and reinserted while the device slept is physically present at
+// wake but the kernel may never re-enumerate it. Nothing produces a hotplug
+// "add" event in that case and no /dev/mmcblk* node appears, so the supervisor
+// would otherwise just mark the card as removed forever. Poking the MMC host
+// rescan attribute asks the kernel to look at the slot again.
 // ---------------------------------------------------------------------------
+
+static void storage_rescan_mmc(void) {
+	static const char *const rescan_paths[] = {
+		"/sys/class/mmc_host/mmc0/rescan",
+		"/sys/class/mmc_host/mmc1/rescan",
+		"/sys/class/mmc_host/mmc2/rescan",
+	};
+
+	for (size_t i = 0; i < sizeof(rescan_paths) / sizeof(rescan_paths[0]); i++) {
+		int fd = open(rescan_paths[i], O_WRONLY | O_CLOEXEC);
+		if (fd < 0) {
+			continue;
+		}
+		// "1" asks the mmc core to rescan this host. Ignore errors: some hosts
+		// are not removable or do not support rescan, and that is normal.
+		(void)write(fd, "1", 1);
+		close(fd);
+	}
+}
 
 static pthread_mutex_t card_lock = PTHREAD_MUTEX_INITIALIZER;
 static storage_config_t *g_storage_cfg;
@@ -924,11 +950,34 @@ void storage_recheck_card(void) {
 		return;
 	}
 
-	// Is there even a card to mount? No point thrashing when the slot is empty.
-	if (!pick_sd_device(g_storage_cfg)) {
+	// Is there even a card to mount? If the device node is missing but we used
+	// to have a card (or a stale mount is still hanging around), the card may
+	// have been swapped while the SD slot was unpowered during suspend and the
+	// kernel never re-enumerated it. A rescan asks it to look again.
+	const char *dev = pick_sd_device(g_storage_cfg);
+	if (!dev) {
+		bool lost_card = card_attached || (sd_root[0] && is_mounted(sd_root));
 		card_databases_detach();
-		pthread_mutex_unlock(&card_lock);
-		return;
+		if (!lost_card) {
+			pthread_mutex_unlock(&card_lock);
+			return;
+		}
+
+		storage_rescan_mmc();
+		for (int attempt = 0; attempt < 10 && !dev; attempt++) {
+			pthread_mutex_unlock(&card_lock);
+			usleep(300 * 1000);
+			pthread_mutex_lock(&card_lock);
+			if (card_released || usb_storage_active()) {
+				pthread_mutex_unlock(&card_lock);
+				return;
+			}
+			dev = pick_sd_device(g_storage_cfg);
+		}
+		if (!dev) {
+			pthread_mutex_unlock(&card_lock);
+			return;
+		}
 	}
 
 	fprintf(stderr, "storage: the card is not readable; putting it back\n");
@@ -941,6 +990,7 @@ void storage_recheck_card(void) {
 	if (mount_sd(g_storage_cfg, g_runtime) == 0 && mount_is_alive(sd_root)) {
 		card_databases_attach(sd_root);
 		fprintf(stderr, "storage: the card is back on %s\n", sd_root);
+		send_notification(g_runtime, "sd_card_inserted");
 	}
 
 	pthread_mutex_unlock(&card_lock);
