@@ -937,6 +937,19 @@ static void albumkey_sql(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 	"(SELECT " columns " FROM MEDIA_TABLE m WHERE m.album = g.album AND m.album_key = g.album_key" \
 	" ORDER BY COALESCE(m.disc,1), m.dis_id LIMIT 1)"
 
+// The artist shown on an album row: the album artist, or the artist on a file
+// with no album artist. Album grouping itself can fall back to folder.
+#define ALBUM_GROUP_ARTIST_RAW "COALESCE(NULLIF(m.album_artist,''), m.artist)"
+#define ALBUM_GROUP_ARTIST ALBUM_GROUP_FIRST(ALBUM_GROUP_ARTIST_RAW)
+// No readable album artist: no artist tag at all on the representative track.
+#define ALBUM_GROUP_NO_ARTIST "(COALESCE(" ALBUM_GROUP_ARTIST ", '') = '')"
+
+// Albums by album artist, then release year (no year last), then title. Only the
+// artist key is reversed for ..._DESC; everything inside one artist stays put.
+#define ALBUM_ARTIST_YEAR_ORDER(artist_dir)                                                                             \
+	ALBUM_GROUP_NO_ARTIST ", sortkey(" ALBUM_GROUP_ARTIST ") " artist_dir ", " YEAR_KEY_UP(ALBUM_GROUP_YEAR)      \
+	", sortkey(album), album_key"
+
 // The single character a name is filed under in an A-Z index, and the group it
 // belongs to. Latin letters come back upper-cased; everything else is stored
 // as-is.
@@ -2795,6 +2808,15 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 				 list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
 		return;
 	}
+	// Every record by album artist, then release year (no year last), then title.
+	// Reversing the order reverses only the artist key; one artist's records stay
+	// in running order. Unfiltered albums only.
+	if ((order == LIBRARY_ORDER_ARTIST_YEAR || order == LIBRARY_ORDER_ARTIST_YEAR_DESC) && kind == LIBRARY_LIST_ALBUMS &&
+		filter == LIBRARY_FILTER_NONE) {
+		snprintf(sql, size, "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE album <> '' ORDER BY %s", select,
+				 order == LIBRARY_ORDER_ARTIST_YEAR ? ALBUM_ARTIST_YEAR_ORDER("ASC") : ALBUM_ARTIST_YEAR_ORDER("DESC"));
+		return;
+	}
 	if (order == LIBRARY_ORDER_ADDED && (kind == LIBRARY_LIST_ARTISTS || kind == LIBRARY_LIST_ALBUM_ARTISTS)) {
 		const char *table = kind == LIBRARY_LIST_ARTISTS ? "ARTIST_TABLE" : "ALBUM_ARTIST_TABLE";
 		const char *column = kind == LIBRARY_LIST_ARTISTS ? "artist" : "album_artist";
@@ -3049,7 +3071,8 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 		bool by_name = kind != LIBRARY_LIST_FAVOURITES && kind != LIBRARY_LIST_PLAYLIST && kind != LIBRARY_LIST_YEARS &&
 					   kind != LIBRARY_LIST_MOST_PLAYED &&
 					   order != LIBRARY_ORDER_ALBUM && order != LIBRARY_ORDER_ADDED && order != LIBRARY_ORDER_YEAR &&
-					   order != LIBRARY_ORDER_YEAR_DESC &&
+					   order != LIBRARY_ORDER_YEAR_DESC && order != LIBRARY_ORDER_ARTIST_YEAR &&
+					   order != LIBRARY_ORDER_ARTIST_YEAR_DESC &&
 					   !(kind == LIBRARY_LIST_TRACKS && filter == LIBRARY_FILTER_ALBUM);
 		ix->buckets_valid = by_name && ix->count > 0;
 	}
