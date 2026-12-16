@@ -155,6 +155,8 @@ ICONS = [
     ("list-x.svg", "list_x", 34),
     ("star-x.svg", "star_x", 34),
     ("search.svg", "search", 34),
+    # The Subsonic downloads, top right of the server list.
+    ("circle-arrow-down.svg", "download_circle", 34),
     ("wifi.svg", "wifi", 46),
     ("bluetooth.svg", "bluetooth", 46),
     # Status bar radios. The wifi glyph is the same arc with none, one, two or
@@ -432,6 +434,7 @@ COLOR_ICONS = [
     ("qobuz.png", "menu_qobuz", SECTION_ICON_SIZE),
     ("radio.png", "menu_radio", SECTION_ICON_SIZE),
     ("podcast.png", "menu_podcast", SECTION_ICON_SIZE),
+    ("subsonic.png", "menu_subsonic", SECTION_ICON_SIZE),
     ("audiobooks.png", "menu_audiobooks", MAIN_MENU_ICON_SIZE),
     ("audiobook-library.png", "menu_audiobook_library", SECTION_ICON_SIZE),
     ("audiobook-series.png", "menu_audiobook_series", SECTION_ICON_SIZE),
@@ -452,6 +455,13 @@ COLOR_ICONS = [
     # versions rather than the menu ones, which would vanish on a dark cover.
     # One size for all three: they replace each other in the same place.
     ("qobuz-badge.png", "qobuz_badge", 52),
+    # The Subsonic servers by product, in the server list and "Add new server".
+    ("srv-navidrome.png", "srv_navidrome", 60),
+    ("srv-jellyfin.png", "srv_jellyfin", 60),
+    ("srv-emby.png", "srv_emby", 60),
+    ("srv-plex.png", "srv_plex", 60),
+    ("srv-nextcloud.png", "srv_nextcloud", 60),
+    ("srv-other.png", "srv_other", 60),
     ("tidal-badge.png", "tidal_badge", 52),
     ("podcast-badge.png", "podcast_badge", 52),
 ]
