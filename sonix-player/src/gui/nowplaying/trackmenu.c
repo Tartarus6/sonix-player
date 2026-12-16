@@ -1,4 +1,5 @@
 #include "trackmenu.h"
+#include "src/gui/nowplaying/ratingcard.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -1824,6 +1825,22 @@ void trackmenu_details_open(const char *path) {
 	switcher_set_player_return(NULL);
 }
 
+// The stars of the playing track (ratingcard.h).
+static void rate_cb(void *user) {
+	(void)user;
+	device_state_t state;
+	device_state_get(&state);
+	if (!state.current_file[0]) {
+		return;
+	}
+	char title[256] = "";
+	if (!library_track_title(state.current_file, title, sizeof(title))) {
+		const char *slash = strrchr(state.current_file, '/');
+		snprintf(title, sizeof(title), "%.255s", slash ? slash + 1 : state.current_file);
+	}
+	ratingcard_open(state.current_file, title);
+}
+
 void trackmenu_open(lv_obj_t *anchor) {
 	// Two tables rather than one with the label patched at runtime, because of
 	// the string-extraction tool: it reads popover_item_t initialisers (see
@@ -1838,6 +1855,7 @@ void trackmenu_open(lv_obj_t *anchor) {
 	static const popover_item_t ITEMS[] = {
 		{"trackmenu_queue", open_queue_cb, NULL},
 		{"add_to_playlist", add_to_playlist_cb, NULL},
+		{"rate_track", rate_cb, NULL},
 		{"show_album", open_album_cb, NULL},
 		{"details", open_details_cb, NULL},
 		{"settings", open_settings_cb, NULL},
@@ -1850,11 +1868,29 @@ void trackmenu_open(lv_obj_t *anchor) {
 		{"settings", open_settings_cb, NULL},
 	};
 
+	// A streamed track is a cache file that will be gone soon: a rating kept
+	// against it would vanish with it, so it is not offered.
+	static const popover_item_t ITEMS_STREAMED[] = {
+		{"trackmenu_queue", open_queue_cb, NULL},
+		{"add_to_playlist", add_to_playlist_cb, NULL},
+		{"show_album", open_album_cb, NULL},
+		{"details", open_details_cb, NULL},
+		{"settings", open_settings_cb, NULL},
+	};
+
 	device_state_t state;
 	device_state_get(&state);
 	bool podcast = state.current_file[0] && podcastcache_is_episode(state.current_file);
+	bool streamed = state.current_file[0] && (qobuzcache_owns(state.current_file) ||
+											  tidalcache_owns(state.current_file));
 
-	popover_show(anchor, podcast ? ITEMS_PODCAST : ITEMS, 5);
+	if (podcast) {
+		popover_show(anchor, ITEMS_PODCAST, 5);
+	} else if (streamed) {
+		popover_show(anchor, ITEMS_STREAMED, 5);
+	} else {
+		popover_show(anchor, ITEMS, 6);
+	}
 }
 
 void trackmenu_init(gui_config_t *cfg) {

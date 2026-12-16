@@ -94,6 +94,11 @@ static const char *const SCHEMA[] = {
 	// from MEDIA_TABLE like the favourites, so a rescan does not forget it.
 	"CREATE TABLE IF NOT EXISTS PLAY_COUNTS(path TEXT PRIMARY KEY, plays INT NOT NULL, last_played INT)",
 
+	// Also local: the stars given to a track, in half stars -- 1 is half a star,
+	// 10 is five -- and when. Keyed by path and kept apart from MEDIA_TABLE for
+	// the same reason as the two above. A track with no stars has no row.
+	"CREATE TABLE IF NOT EXISTS RATINGS(path TEXT PRIMARY KEY, stars INT NOT NULL, rated_at INT)",
+
 	// Also local: every track the queue has played, one row each time, in the
 	// order it happened (the queue page's History). The title and artist are
 	// written down with the row, so a rescan, or the file going, does not take
@@ -1467,7 +1472,7 @@ static bool playlist_table(const char *name, char *out, size_t out_size);
 static const char *const KEPT_TABLES[] = {
 	"FAVOURITES",			"PLAYBACK_STATE",		"PLAYBACK_QUEUE", "PLAYBACK_QUEUE_STATE",
 	"PLAYBACK_QUEUE_QUERY", "PLAYBACK_QUEUE_ALBUM", "PLAYLIST_MIGRATION",   "PLAY_COUNTS",
-	"PLAY_HISTORY",
+	"PLAY_HISTORY",			"RATINGS",
 };
 
 // Copies one table from the attached damaged file. A table the damage reaches
@@ -2656,6 +2661,49 @@ static bool search_pattern(const char *query, char *out, size_t size) {
 	out[at++] = '%';
 	out[at] = '\0';
 	return true;
+}
+
+int library_track_rating(const char *path) {
+	if (!path || !path[0]) {
+		return 0;
+	}
+	int stars = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT stars FROM RATINGS WHERE path=?1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			stars = sqlite3_column_int(stmt, 0);
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return stars < 0 ? 0 : stars > LIBRARY_RATING_MAX ? LIBRARY_RATING_MAX : stars;
+}
+
+bool library_set_track_rating(const char *path, int stars) {
+	if (!path || !path[0] || stars < 0 || stars > LIBRARY_RATING_MAX) {
+		return false;
+	}
+	bool ok = false;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	const char *sql = stars == 0 ? "DELETE FROM RATINGS WHERE path=?1"
+								 : "INSERT INTO RATINGS(path, stars, rated_at) VALUES(?1, ?2, strftime('%s','now'))"
+								   " ON CONFLICT(path) DO UPDATE SET stars=excluded.stars, rated_at=excluded.rated_at";
+	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		if (stars > 0) {
+			sqlite3_bind_int(stmt, 2, stars);
+		}
+		ok = sqlite3_step(stmt) == SQLITE_DONE;
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	if (!ok) {
+		fprintf(stderr, "library: could not set the rating of %s\n", path);
+	}
+	return ok;
 }
 
 static void list_sql(char *sql, size_t size, const char *select, library_list_t kind, library_filter_t filter,

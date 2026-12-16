@@ -64,6 +64,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 - **Cover colour** - the buttons and the bar take the main colour of the cover.
 - **Cover Flow** - swipe up from the bottom edge of the Music page to flip through your albums.
 - **Queue**, **Details** (format, bitrate, length, size, ReplayGain and more) and **Show album** from the menu.
+- **Ratings** - rate the track from the menu with whole or half stars, by tapping or sliding. The rating shows as a star and number beside the track in the lists, and is kept in the library on the card.
 - **Chapters** and **speed** when an audiobook or a podcast is playing.
 
 ## Lyrics
