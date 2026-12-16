@@ -420,6 +420,19 @@ bool lyrics_load(const char *path, const char *title, lyrics_t *out) {
 	return true;
 }
 
+bool lyrics_from_text(char *text, lyrics_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (!text) {
+		return false;
+	}
+	out->arena = text;
+	if (!parse(text, out)) {
+		lyrics_free(out);
+		return false;
+	}
+	return true;
+}
+
 void lyrics_free(lyrics_t *lyrics) {
 	if (!lyrics) {
 		return;

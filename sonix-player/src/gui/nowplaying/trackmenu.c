@@ -1,4 +1,5 @@
 #include "trackmenu.h"
+#include "src/gui/nowplaying/ratingcard.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 #include "src/gui/library/playlistpage.h"
 #include "src/gui/streaming/qobuzpage.h"
 #include "src/gui/streaming/tidalpage.h"
+#include "src/gui/streaming/navidromepage.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/settings/musicsettings.h"
 #include "src/gui/shell/settingsrow.h"
@@ -32,6 +34,8 @@
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/subsonic.h"
+#include "src/system/streaming/subsoniccache.h"
 #include "src/system/library/library.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/core/utils.h"
@@ -1507,7 +1511,8 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// duration, which is how dense the file is. Lossy files already carry it in
 	// the row above, and for a streamed track the cache file may be half
 	// downloaded, making the number meaningless.
-	if (!lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && duration_secs > 0.5) {
+	if (!lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && !subsoniccache_owns(file) &&
+		duration_secs > 0.5) {
 		struct stat st_kbps;
 		if (stat(file, &st_kbps) == 0 && st_kbps.st_size > 0) {
 			int avg = (int)((double)st_kbps.st_size * 8.0 / duration_secs / 1000.0 + 0.5);
@@ -1537,9 +1542,22 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// which may still be downloading -- a number that grows on screen by itself
 	// and describes the download, not the track.
 	struct stat st;
-	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && stat(file, &st) == 0) {
+	long server_size = 0;
+	int server_kbps = 0;
+	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && !subsoniccache_owns(file) && stat(file, &st) == 0) {
 		snprintf(buffer, sizeof(buffer), "%.1f MB", st.st_size / (1024.0 * 1024.0));
 		details_add_row("trackmenu_size", buffer);
+	} else if (navidromepage_track_file(file, &server_size, &server_kbps)) {
+		// A Subsonic stream: what the server says of the file it keeps, which
+		// does not grow on screen as the cache copy downloads.
+		if (!lossy && server_kbps > 0) {
+			snprintf(buffer, sizeof(buffer), "%d kbps", server_kbps);
+			details_add_row("trackmenu_bitrate", buffer);
+		}
+		if (server_size > 0) {
+			snprintf(buffer, sizeof(buffer), "%.1f MB", server_size / (1024.0 * 1024.0));
+			details_add_row("trackmenu_size", buffer);
+		}
 	}
 
 	// The path, except for a streamed track: that lives in a cache directory
@@ -1549,6 +1567,11 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 		details_add_row("trackmenu_source", "qobuz");
 	} else if (tidalcache_owns(file)) {
 		details_add_row("trackmenu_source", "tidal");
+	} else if (subsoniccache_owns(file)) {
+		// The server it streams from, by its name ("Navidrome", "Jellyfin"...).
+		char name[64];
+		navidromepage_server_name(name, sizeof(name));
+		details_add_row("trackmenu_source", name[0] ? name : "Subsonic");
 	} else {
 		details_add_row("trackmenu_file", details_card_path(file));
 	}
@@ -1618,6 +1641,7 @@ static void details_rebuild(void) {
 	// average, but only for a local file -- a streamed one may still be half
 	// downloaded and the number would climb by itself.
 	if (lossy && kbps <= 0 && !qobuzcache_owns(state.current_file) && !tidalcache_owns(state.current_file) &&
+		!subsoniccache_owns(state.current_file) &&
 		state.progress_total_secs > 0.5) {
 		struct stat st_lossy;
 		if (stat(state.current_file, &st_lossy) == 0 && st_lossy.st_size > 0) {
@@ -1791,6 +1815,24 @@ static void open_album_cb(void *user) {
 		return;
 	}
 
+	// And for Navidrome.
+	char navidrome_album[SUBSONIC_ID_MAX];
+	if (subsoniccache_album_id(state.current_file, navidrome_album, sizeof(navidrome_album))) {
+		char title[256];
+		if (!library_track_album(state.current_file, title, sizeof(title)) || !title[0]) {
+			device_state_t now;
+			device_state_get(&now);
+			snprintf(title, sizeof(title), "%s", now.metadata.album);
+		}
+		player_sheet_close(false);
+		if (!navidromepage_open_album(navidrome_album, title)) {
+			gui_notify_popup("trackmenu_no_album");
+			return;
+		}
+		switcher_set_player_return(navidrome_list_screen);
+		return;
+	}
+
 	char album[256];
 	if (!library_track_album_value(state.current_file, album, sizeof(album)) || !album[0]) {
 		gui_notify_popup("trackmenu_no_album");
@@ -1824,6 +1866,27 @@ void trackmenu_details_open(const char *path) {
 	switcher_set_player_return(NULL);
 }
 
+// The stars of the playing track (ratingcard.h).
+static void rate_cb(void *user) {
+	(void)user;
+	device_state_t state;
+	device_state_get(&state);
+	if (!state.current_file[0]) {
+		return;
+	}
+	char title[256] = "";
+	if (!library_track_title(state.current_file, title, sizeof(title))) {
+		const char *slash = strrchr(state.current_file, '/');
+		snprintf(title, sizeof(title), "%.255s", slash ? slash + 1 : state.current_file);
+	}
+	ratingcard_open(state.current_file, title);
+}
+
+static void download_cb(void *user) {
+	(void)user;
+	navidromepage_download_playing();
+}
+
 void trackmenu_open(lv_obj_t *anchor) {
 	// Two tables rather than one with the label patched at runtime, because of
 	// the string-extraction tool: it reads popover_item_t initialisers (see
@@ -1838,6 +1901,7 @@ void trackmenu_open(lv_obj_t *anchor) {
 	static const popover_item_t ITEMS[] = {
 		{"trackmenu_queue", open_queue_cb, NULL},
 		{"add_to_playlist", add_to_playlist_cb, NULL},
+		{"rate_track", rate_cb, NULL},
 		{"show_album", open_album_cb, NULL},
 		{"details", open_details_cb, NULL},
 		{"settings", open_settings_cb, NULL},
@@ -1850,11 +1914,43 @@ void trackmenu_open(lv_obj_t *anchor) {
 		{"settings", open_settings_cb, NULL},
 	};
 
+	// A streamed track is a cache file that will be gone soon: a rating kept
+	// against it would vanish with it, so it is not offered.
+	static const popover_item_t ITEMS_STREAMED[] = {
+		{"trackmenu_queue", open_queue_cb, NULL},
+		{"add_to_playlist", add_to_playlist_cb, NULL},
+		{"show_album", open_album_cb, NULL},
+		{"details", open_details_cb, NULL},
+		{"settings", open_settings_cb, NULL},
+	};
+
+	// A Subsonic stream (from any of its servers) can also be kept: downloaded
+	// to the downloads library, as from the list's own menu.
+	static const popover_item_t ITEMS_SUBSONIC[] = {
+		{"trackmenu_queue", open_queue_cb, NULL},
+		{"add_to_playlist", add_to_playlist_cb, NULL},
+		{"show_album", open_album_cb, NULL},
+		{"details", open_details_cb, NULL},
+		{"navidrome_download", download_cb, NULL},
+		{"settings", open_settings_cb, NULL},
+	};
+
 	device_state_t state;
 	device_state_get(&state);
 	bool podcast = state.current_file[0] && podcastcache_is_episode(state.current_file);
+	bool streamed = state.current_file[0] && (qobuzcache_owns(state.current_file) ||
+											  tidalcache_owns(state.current_file) ||
+											  subsoniccache_owns(state.current_file));
 
-	popover_show(anchor, podcast ? ITEMS_PODCAST : ITEMS, 5);
+	if (podcast) {
+		popover_show(anchor, ITEMS_PODCAST, 5);
+	} else if (state.current_file[0] && subsoniccache_owns(state.current_file)) {
+		popover_show(anchor, ITEMS_SUBSONIC, 6);
+	} else if (streamed) {
+		popover_show(anchor, ITEMS_STREAMED, 5);
+	} else {
+		popover_show(anchor, ITEMS, 6);
+	}
 }
 
 void trackmenu_init(gui_config_t *cfg) {
