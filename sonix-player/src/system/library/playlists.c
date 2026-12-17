@@ -742,6 +742,31 @@ int playlists_count_lines(const char *name) { return playlists_count_tracks(name
 // import
 // ---------------------------------------------------------------------------
 
+// Linked list node for playlist candidates used during import.
+typedef struct {
+	playlists_candidate_t data;
+	void *next;
+} playlists_candidate_node_t;
+
+// Linked list for playlists candidates used during import.
+typedef struct {
+	playlists_candidate_node_t *head;
+	playlists_candidate_node_t *tail;
+	int size;
+} playlists_candidate_list_t;
+
+static void destroy_playlists_candidates_list(playlists_candidate_list_t *list) {
+	playlists_candidate_node_t *current = list->head;
+	while (current) {
+		playlists_candidate_node_t *next = current->next;
+		free(current);
+		current = next;
+	}
+	list->head = NULL;
+	list->tail = NULL;
+	list->size = 0;
+}
+
 static bool has_playlist_extension(const char *file_name) {
 	size_t len = strlen(file_name);
 	if (len >= 5 && strcasecmp(file_name + len - 4, ".m3u") == 0) {
@@ -785,9 +810,8 @@ static int candidate_cmp(const void *a, const void *b) {
 	return strcasecmp(x->name, y->name);
 }
 
-static void consider_candidate(const char *folder, const char *file_name, enum PlaylistLocation playlist_location, playlists_candidate_t *out,
-							   int max, int *count) {
-	if (*count >= max || !has_playlist_extension(file_name)) {
+static void consider_candidate(const char *folder, const char *file_name, enum PlaylistLocation playlist_location, playlists_candidate_list_t *list) {
+	if (!has_playlist_extension(file_name)) {
 		return;
 	}
 
@@ -800,22 +824,43 @@ static void consider_candidate(const char *folder, const char *file_name, enum P
 	if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
 		return;
 	}
-	playlists_candidate_t *slot = &out[*count];
-	name_from_file(file_name, slot->name, sizeof(slot->name));
+
+	// Create a playlist candidate and fill in its data
+	playlists_candidate_t slot = {0};
+	name_from_file(file_name, slot.name, sizeof(slot.name));
 	// A file named like a playlist that is already there is offered all the
 	// same, marked, since importing it replaces that playlist.
-	slot->exists = library_playlist_exists(slot->name);
-	copy_capped(slot->path, sizeof(slot->path), full);
-	slot->playlist_location = playlist_location;
-	(*count)++;
+	slot.exists = library_playlist_exists(slot.name);
+	copy_capped(slot.path, sizeof(slot.path), full);
+	slot.playlist_location = playlist_location;
+
+	// Add the candidate to the linked list
+	playlists_candidate_node_t *node = calloc(1, sizeof(playlists_candidate_node_t));
+	if (!node) {
+		perror("playlists: could not allocate memory for playlists candidate node");
+		return;
+	}
+	node->data = slot;
+	node->next = NULL;
+
+	if (!list->head) {
+		list->head = node;
+		list->tail = node;
+	} else {
+		list->tail->next = node;
+		list->tail = node;
+	}
+	list->size++;
 }
 
-int playlists_importable(playlists_candidate_t *out, int max) {
-	if (!out || max <= 0 || !card_root[0]) {
+int playlists_importable(playlists_candidate_t **out) {
+	if (!card_root[0]) {
+		*out = NULL;
 		return 0;
 	}
 
-	int count = 0;
+	// Setup a linked list to hold the import candidates
+	playlists_candidate_list_t list = {.head = NULL, .tail = NULL, .size = 0};
 
 	// The root of the card, and only the root: a playlist copied over lands
 	// there, and walking the whole card looking for more would be the library
@@ -823,8 +868,8 @@ int playlists_importable(playlists_candidate_t *out, int max) {
 	DIR *dir = opendir(card_root);
 	if (dir) {
 		struct dirent *de;
-		while (count < max && (de = readdir(dir)) != NULL) {
-			consider_candidate(card_root, de->d_name, PLAYLIST_LOCATION_SD_ROOT, out, max, &count);
+		while ((de = readdir(dir)) != NULL) {
+			consider_candidate(card_root, de->d_name, PLAYLIST_LOCATION_SD_ROOT, &list);
 		}
 		closedir(dir);
 	}
@@ -836,8 +881,8 @@ int playlists_importable(playlists_candidate_t *out, int max) {
 		dir = opendir(dir_path);
 		if (dir) {
 			struct dirent *de;
-			while (count < max && (de = readdir(dir)) != NULL) {
-				consider_candidate(dir_path, de->d_name, PLAYLIST_LOCATION_PLAYLIST, out, max, &count);
+			while ((de = readdir(dir)) != NULL) {
+				consider_candidate(dir_path, de->d_name, PLAYLIST_LOCATION_PLAYLIST, &list);
 			}
 			closedir(dir);
 		}
@@ -849,14 +894,35 @@ int playlists_importable(playlists_candidate_t *out, int max) {
 		dir = opendir(playlist_data_path);
 		if (dir) {
 			struct dirent *de;
-			while (count < max && (de = readdir(dir)) != NULL) {
-				consider_candidate(playlist_data_path, de->d_name, PLAYLIST_LOCATION_PLAYLIST_DATA, out, max, &count);
+			while ((de = readdir(dir)) != NULL) {
+				consider_candidate(playlist_data_path, de->d_name, PLAYLIST_LOCATION_PLAYLIST_DATA, &list);
 			}
 			closedir(dir);
 		}
 	}
 
-	qsort(out, (size_t)count, sizeof(*out), candidate_cmp);
+	// Copy the nodes/data from the linked list into `out` as a continguous flat array
+	int count = list.size;
+	if (count == 0) {
+		*out = NULL;
+		return 0;
+	}
+	*out = calloc(count, sizeof(playlists_candidate_t));
+	if (!(*out)) {
+		perror("playlists: could not allocate memory for the playlists_candidate array");
+		destroy_playlists_candidates_list(&list);
+		return 0;
+	}
+
+	playlists_candidate_node_t *current = list.head;
+	for (int i = 0; i < count; i++) {
+		(*out)[i] = current->data;
+		current = current->next;
+	}
+	destroy_playlists_candidates_list(&list);
+
+	// Sort the playlists candidates
+	qsort(*out, (size_t)count, sizeof(**out), candidate_cmp);
 	return count;
 }
 

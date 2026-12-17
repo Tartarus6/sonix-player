@@ -619,8 +619,6 @@ static bool collect_row_cb(const char *name, void *user) {
 // to do while the user waits.
 // ---------------------------------------------------------------------------
 
-#define IMPORT_MAX_CANDIDATES 24
-
 // The warning mark on a row that would replace a playlist: amber, readable on
 // the light card and the dark one alike.
 #define IMPORT_ALERT_COLOUR 0xE0A030
@@ -632,10 +630,16 @@ static lv_obj_t *import_action; // the button along the bottom
 static lv_obj_t *import_action_label;
 static lv_obj_t *import_btn; // the corner button that opens all this
 
-static playlists_candidate_t import_candidates[IMPORT_MAX_CANDIDATES];
-static bool import_selected[IMPORT_MAX_CANDIDATES];
-static lv_obj_t *import_ticks[IMPORT_MAX_CANDIDATES];
+static playlists_candidate_t *import_candidates = NULL;
+static bool *import_selected = NULL;
+static lv_obj_t **import_ticks = NULL;
+
 static int import_count;
+
+// Used to free `import_candidates`, `import_selected`, and `import_ticks`, as well
+// as setting `import_count` to zero when starting a new import or cleaning up.
+static void import_free_state(void);
+
 // Set on the interface thread, cleared there too -- except by a worker that has
 // given up handing its result back, which is why it is volatile.
 static volatile bool import_running;
@@ -646,7 +650,7 @@ static volatile bool import_running;
 static uint32_t import_generation;
 
 typedef struct {
-	playlists_candidate_t items[IMPORT_MAX_CANDIDATES];
+	playlists_candidate_t *items;
 	int count;
 	uint32_t generation;
 } import_job_t;
@@ -662,7 +666,7 @@ typedef struct {
 	uint32_t generation;
 	int imported;
 	int count;
-	import_entry_t entries[IMPORT_MAX_CANDIDATES];
+	import_entry_t *entries;
 } import_result_t;
 
 static void import_layer_hide(void);
@@ -749,7 +753,7 @@ static void report_add_entry(const import_entry_t *entry) {
 
 static void import_show_report(const import_result_t *result) {
 	lv_obj_clean(import_body);
-	for (int i = 0; i < IMPORT_MAX_CANDIDATES; i++) {
+	for (int i = 0; i < import_count; i++) {
 		import_ticks[i] = NULL;
 	}
 
@@ -773,6 +777,7 @@ static void import_finished(void *user) {
 	if (result->imported > 0) {
 		rebuild_rows(); // the page has playlists it did not have a moment ago
 	}
+	free(result->entries);
 	free(result);
 }
 
@@ -784,6 +789,14 @@ static void *import_worker(void *arg) {
 
 	import_result_t *result = calloc(1, sizeof(*result));
 	if (!result) {
+		free(job->items);
+		free(job);
+		return NULL;
+	}
+	result->entries = calloc(job->count, sizeof(import_entry_t));
+	if (!result->entries) {
+		free(result);
+		free(job->items);
 		free(job);
 		return NULL;
 	}
@@ -804,6 +817,7 @@ static void *import_worker(void *arg) {
 		result->imported++;
 	}
 
+	free(job->items);
 	free(job);
 
 	// gui_post refuses when its queue is full, and dropping the result would
@@ -814,6 +828,7 @@ static void *import_worker(void *arg) {
 		}
 		usleep(100000);
 	}
+	free(result->entries);
 	free(result);
 	import_running = false;
 	return NULL;
@@ -849,12 +864,18 @@ static bool import_start(void) {
 	if (!job) {
 		return false;
 	}
+	job->items = calloc(import_count, sizeof(playlists_candidate_t));
+	if (!job->items) {
+		free(job);
+		return false;
+	}
 	for (int i = 0; i < import_count; i++) {
 		if (import_selected[i]) {
 			job->items[job->count++] = import_candidates[i];
 		}
 	}
 	if (job->count == 0) {
+		free(job->items);
 		free(job);
 		gui_notify_popup("playlist_choose_at_least_one_playlist");
 		return false;
@@ -863,6 +884,7 @@ static bool import_start(void) {
 
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, import_worker, job) != 0) {
+		free(job->items);
 		free(job);
 		gui_notify_popup("playlist_cannot_import_the_playlists");
 		return false;
@@ -873,7 +895,7 @@ static bool import_start(void) {
 	// The waiting state: the rows go, because tapping them now would change a
 	// selection the worker has already taken a copy of.
 	lv_obj_clean(import_body);
-	for (int i = 0; i < IMPORT_MAX_CANDIDATES; i++) {
+	for (int i = 0; i < import_count; i++) {
 		import_ticks[i] = NULL;
 	}
 	lv_obj_t *label = lv_label_create(import_body);
@@ -894,7 +916,7 @@ static void import_overwrite_confirmed(void *user) {
 		return;
 	}
 	if (import_start()) {
-		import_count = 0;
+		import_free_state();
 	}
 }
 
@@ -947,11 +969,21 @@ static void import_action_cb(lv_event_t *e) {
 	// are rows to choose from, and closes the report afterwards.
 	if (import_count > 0) {
 		if (!import_confirm_overwrite() && import_start()) {
-			import_count = 0; // the rows are gone; the next press closes
+			import_free_state(); // the rows are gone; the next press closes
 		}
 		return;
 	}
 	import_layer_hide();
+}
+
+static void import_free_state(void) {
+	free(import_candidates);
+	free(import_selected);
+	free(import_ticks);
+	import_candidates = NULL;
+	import_selected = NULL;
+	import_ticks = NULL;
+	import_count = 0;
 }
 
 static void import_layer_hide(void) {
@@ -960,10 +992,7 @@ static void import_layer_hide(void) {
 	}
 	back_btn_hide_on_screen(playlistpage_screen, false);
 	import_generation++;
-	import_count = 0;
-	for (int i = 0; i < IMPORT_MAX_CANDIDATES; i++) {
-		import_ticks[i] = NULL;
-	}
+	import_free_state();
 }
 
 static void import_close_cb(lv_event_t *e) {
@@ -1050,20 +1079,40 @@ static void import_btn_cb(lv_event_t *e) {
 		return;
 	}
 
-	import_count = playlists_importable(import_candidates, IMPORT_MAX_CANDIDATES);
-	if (import_count == 0) {
+	import_free_state(); // Reset the import state before starting
+
+	import_count = playlists_importable(&import_candidates);
+	if (import_count == 0 || import_candidates == NULL) {
 		gui_notify_popup("playlist_no_playlists_to_import");
 		return;
 	}
 
+	import_selected = calloc(import_count, sizeof(bool));
+	if (!import_selected) {
+		perror("playlist: could not allocate memory for import_selected");
+		import_count = 0;
+		free(import_candidates);
+		import_candidates = NULL;
+		return;
+	}
+
+	import_ticks = calloc(import_count, sizeof(lv_obj_t *));
+	if (!import_ticks) {
+		perror("playlist: could not allocate memory for import_ticks");
+		import_count = 0;
+		free(import_candidates);
+		import_candidates = NULL;
+		free(import_selected);
+		import_selected = NULL;
+		return;
+	}
+
 	lv_obj_clean(import_body);
-	for (int i = 0; i < IMPORT_MAX_CANDIDATES; i++) {
-		import_ticks[i] = NULL;
+	for (int i = 0; i < import_count; i++) {
 		// Everything found, unless unticked -- except what would replace a
 		// playlist that is already there, which waits to be asked for.
-		import_selected[i] = i < import_count && !import_candidates[i].exists;
-	}
-	for (int i = 0; i < import_count; i++) {
+		import_selected[i] = !import_candidates[i].exists;
+
 		import_add_candidate_row(i);
 	}
 
