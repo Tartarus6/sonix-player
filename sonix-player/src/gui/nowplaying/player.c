@@ -2561,7 +2561,7 @@ static const lv_image_dsc_t *studio_quality_mark(const device_state_t *state) {
 	audio_get_stream_info(&rate, &channels);
 	int bits = audio_get_stream_bits();
 	// CD is 16 bit at 44.1 kHz or below, as in the library lists
-	// (library_track_quality); 48 kHz and up is Hi-Res.
+	// (library_track_audio); 48 kHz and up is Hi-Res.
 	if (rate > 44100 || bits > 16) {
 		return &icon_quality_hifi;
 	}
