@@ -4,6 +4,8 @@
 #include "src/system/audio/usbaudio.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -32,12 +34,8 @@ static const int SW_HDB[101] = {
 // and an unnecessary one to call per volume change: there are 101 answers and
 // they never change.
 static int64_t coefficient[101];
-static bool table_ready;
-
-// The index in force. A plain int, written by whoever moves the volume and read
-// by the playback thread; a word-sized load and store, so the worst a reader
-// can see is the level from a moment ago.
-static int sw_index = 100;
+static pthread_once_t table_once = PTHREAD_ONCE_INIT;
+static atomic_int sw_index = 100;
 
 static int clamp_index(int percent) {
 	if (percent < 0) {
@@ -59,9 +57,6 @@ static int64_t stock_q31(int effective_tenths) {
 }
 
 static void build_table(void) {
-	if (table_ready) {
-		return;
-	}
 	for (int i = 0; i <= 100; i++) {
 		coefficient[i] = stock_q31(SW_HDB[i]);
 	}
@@ -70,18 +65,14 @@ static void build_table(void) {
 	// out as a zeroed buffer; -150 dB leaves a coefficient of 67, which is a
 	// signal, and the one place a volume control must be exact is the bottom.
 	coefficient[0] = 0;
-	table_ready = true;
 }
 
-void swvolume_set_index(int percent) {
-	build_table();
-	sw_index = clamp_index(percent);
-}
+void swvolume_set_index(int percent) { atomic_store(&sw_index, clamp_index(percent)); }
 
 int swvolume_millibel(int percent) { return SW_HDB[clamp_index(percent)]; }
 
 int64_t swvolume_coefficient(int percent) {
-	build_table();
+	pthread_once(&table_once, build_table);
 	return coefficient[clamp_index(percent)];
 }
 
@@ -101,37 +92,29 @@ int64_t swvolume_coefficient(int percent) {
 // Bluetooth is asked first and separately: usbaudio_poll() gives up as soon as
 // Bluetooth is playing, so a USB card that was in use keeps saying so while the
 // sound is going over the air.
-// The gain usbaudio.c asked for, as a Q31 coefficient; 0 is silence. Written
-// whole by the thread that moves the volume and read by the playback thread,
-// the same word-sized handoff as sw_index.
-static volatile int64_t usb_gain_q31 = 2147483648LL;
-static volatile bool usb_gain_set;
+// Publish gain, mute (0), or the absence of a gain in one word. On the R1 a
+// 64-bit load can tear, and a separate flag can disagree with the value.
+#define UNITY_Q31 UINT32_C(2147483648)
+#define USB_GAIN_UNSET UINT32_MAX
+static _Atomic(uint32_t) usb_gain_q31 = USB_GAIN_UNSET;
 
 void swvolume_set_usb_gain(long db100, bool mute) {
 	if (db100 > 0) {
 		db100 = 0;
 	}
-	usb_gain_q31 = mute ? 0 : (int64_t)(pow(10.0, (double)db100 / 2000.0) * 2147483648.0);
-	usb_gain_set = true;
+	atomic_store(&usb_gain_q31, mute ? 0 : (uint32_t)(pow(10.0, (double)db100 / 2000.0) * UNITY_Q31));
 }
 
-void swvolume_clear_usb_gain(void) {
-	usb_gain_set = false;
-	usb_gain_q31 = 2147483648LL;
+void swvolume_clear_usb_gain(void) { atomic_store(&usb_gain_q31, USB_GAIN_UNSET); }
+
+static bool gain_applies(uint32_t usb_gain) {
+	if (audio_output_is_bluetooth() || !usbaudio_active()) {
+		return false;
+	}
+	return usb_gain == USB_GAIN_UNSET ? !usbaudio_has_volume_control() : usb_gain < UNITY_Q31;
 }
 
-bool swvolume_active(void) {
-	if (audio_output_is_bluetooth()) {
-		return false;
-	}
-	if (!usbaudio_active()) {
-		return false;
-	}
-	if (usb_gain_set) {
-		return usb_gain_q31 < 2147483648LL;
-	}
-	return !usbaudio_has_volume_control();
-}
+bool swvolume_active(void) { return gain_applies(atomic_load(&usb_gain_q31)); }
 
 // What to do with this buffer: the Q31 coefficient, or one of two answers that
 // are not a multiply.
@@ -143,35 +126,28 @@ typedef enum {
 
 static sw_action_t gain_now(int64_t *gain) {
 	*gain = 0;
-	if (!table_ready || !swvolume_active()) {
+	uint32_t usb_gain = atomic_load(&usb_gain_q31);
+	if (!gain_applies(usb_gain)) {
 		return SW_PASS;
 	}
 
-	if (usb_gain_set) {
-		int64_t q31 = usb_gain_q31;
-		if (q31 == 0) {
-			return SW_MUTE;
-		}
-		if (q31 >= 2147483648LL) {
-			return SW_PASS;
-		}
-		*gain = q31;
-		return SW_SCALE;
+	if (usb_gain != USB_GAIN_UNSET) {
+		*gain = usb_gain;
+		return usb_gain == 0 ? SW_MUTE : SW_SCALE;
 	}
 
-	int idx = clamp_index(sw_index);
+	int idx = atomic_load(&sw_index);
 	if (idx == 0) {
 		return SW_MUTE;
 	}
 
-	int64_t q31 = coefficient[idx];
-	if (q31 == 2147483648LL) {
+	int64_t q31 = swvolume_coefficient(idx);
+	if (q31 == UNITY_Q31) {
 		return SW_PASS; // unity: index 100
 	}
 
-	static int said = -1;
-	if (said != idx) {
-		said = idx;
+	static atomic_int said = -1;
+	if (atomic_load(&said) != idx && atomic_exchange(&said, idx) != idx) {
 		fprintf(stderr, "swvolume: index %d -> %.1f dB (Q31 %lld)\n", idx, SW_HDB[idx] / 10.0, (long long)q31);
 	}
 
