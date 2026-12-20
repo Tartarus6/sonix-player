@@ -14,6 +14,7 @@
 #include "src/system/core/sha256.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/firmware.h"
+#include "src/system/device/ota_version.h"
 #include "src/system/device/sysinfo.h"
 #include "src/system/device/system.h"
 #include "src/system/net/http.h"
@@ -142,38 +143,6 @@ const char *ota_installed_version(void) { return sysinfo_os_version(); }
 // versions
 // ---------------------------------------------------------------------------
 
-#define VERSION_PARTS 4
-
-// "1.0.2", "v1.0.2", "1.0.2-r1": up to four numbers, a leading v ignored,
-// anything after the numbers ignored. False when there is no number at all.
-static bool parse_version(const char *text, long out[VERSION_PARTS]) {
-	memset(out, 0, sizeof(long) * VERSION_PARTS);
-	const char *p = text;
-	if (*p == 'v' || *p == 'V') {
-		p++;
-	}
-	if (!isdigit((unsigned char)*p)) {
-		return false;
-	}
-	for (int i = 0; i < VERSION_PARTS && isdigit((unsigned char)*p); i++) {
-		out[i] = strtol(p, (char **)&p, 10);
-		if (*p != '.') {
-			break;
-		}
-		p++;
-	}
-	return true;
-}
-
-static int version_cmp(const long a[VERSION_PARTS], const long b[VERSION_PARTS]) {
-	for (int i = 0; i < VERSION_PARTS; i++) {
-		if (a[i] != b[i]) {
-			return a[i] < b[i] ? -1 : 1;
-		}
-	}
-	return 0;
-}
-
 // ---------------------------------------------------------------------------
 // the release list
 // ---------------------------------------------------------------------------
@@ -220,13 +189,11 @@ static ota_result_t pick_release(const json_doc_t *doc) {
 		return OTA_CHECK_FAILED;
 	}
 
-	long installed[VERSION_PARTS];
-	if (!parse_version(ota_installed_version(), installed)) {
-		memset(installed, 0, sizeof(installed));
-	}
+	ota_version_t installed = {0};
+	ota_version_parse(ota_installed_version(), &installed);
 
-	long best[VERSION_PARTS];
-	memcpy(best, installed, sizeof(best));
+	ota_version_t best;
+	memcpy(&best, &installed, sizeof(best));
 	int best_rel = -1, best_asset = -1;
 
 	int count = json_len(doc, root);
@@ -236,11 +203,11 @@ static ota_result_t pick_release(const json_doc_t *doc) {
 			continue;
 		}
 		char tag[32];
-		long version[VERSION_PARTS];
-		if (!json_obj_str(doc, rel, "tag_name", tag, sizeof(tag)) || !parse_version(tag, version)) {
+		ota_version_t version;
+		if (!json_obj_str(doc, rel, "tag_name", tag, sizeof(tag)) || !ota_version_parse(tag, &version)) {
 			continue;
 		}
-		if (version_cmp(version, best) <= 0) {
+		if (ota_version_cmp(&version, &best) <= 0) {
 			continue;
 		}
 		int asset = find_asset(doc, rel);
@@ -248,7 +215,7 @@ static ota_result_t pick_release(const json_doc_t *doc) {
 			printf("ota: %s has no %s.upt, skipped\n", tag, stem);
 			continue;
 		}
-		memcpy(best, version, sizeof(best));
+		memcpy(&best, &version, sizeof(best));
 		best_rel = rel;
 		best_asset = asset;
 	}
