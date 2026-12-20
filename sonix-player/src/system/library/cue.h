@@ -22,10 +22,11 @@
 //       TITLE "Second Song"
 //       INDEX 01 05:23:40
 //
-// The parser never allocates: everything lands in the cue_sheet_t the caller
-// owns. Sheets come off a card anyone can write to, so nothing in here trusts
-// the file -- oversized fields truncate, absurd counts and timestamps are
-// dropped, and an unreadable sheet is simply "not a sheet".
+// No output storage is allocated; everything lands in the cue_sheet_t the
+// caller owns, and temporary buffers are freed internally. Sheets come off a
+// card anyone can write to, so nothing in here trusts the file -- oversized
+// fields truncate, absurd counts and timestamps are dropped, and an unreadable
+// sheet is simply "not a sheet".
 
 #define CUE_MAX_TRACKS 99
 
