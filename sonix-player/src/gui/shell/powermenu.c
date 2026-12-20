@@ -76,6 +76,12 @@ void powermenu_show(void) {
 	lv_obj_set_hidden(panel, false);
 	lv_obj_move_foreground(panel);
 	power_hold_screen_on(true);
+
+	if (!power_screen_is_on()) {
+		power_screen_on();
+		// The wake hook may have raised the screensaver in front of us.
+		lv_obj_move_foreground(panel);
+	}
 }
 
 static void hide(void) {
