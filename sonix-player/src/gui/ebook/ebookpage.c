@@ -21,6 +21,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/library/library.h"
 
 lv_obj_t *ebookpage_screen;
 
@@ -186,7 +187,7 @@ static void shelf_free(void) {
 }
 
 static int compare_entries(const void *a, const void *b) {
-	return strcasecmp(((const shelf_entry_t *)a)->name, ((const shelf_entry_t *)b)->name);
+	return library_natural_compare(((const shelf_entry_t *)a)->name, ((const shelf_entry_t *)b)->name);
 }
 
 static void scan_folder(void) {

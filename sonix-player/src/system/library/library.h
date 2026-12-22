@@ -481,12 +481,15 @@ int library_collate_listorder(void *unused, int len_a, const void *a, int len_b,
 // Whether that leading article is skipped at all. On by default. Switched off,
 // "The Beatles" files under T.
 //
-// It reaches the music lists through the stored sort key, which is written at
-// scan time: changing it only shows up after the next scan. That is deliberate
-// rather than a shortcut -- reordering the lists without rewriting the keys
-// would leave the A-Z strip counting one order while the rows are in another.
+// It reaches the music lists through the stored sort key. Changing it takes
+// effect at once for comparisons, and library_sortkeys_regenerate() rebuilds the
+// stored keys in the background so the indexed order catches up.
 void library_set_skip_articles(bool on);
 bool library_skip_articles(void);
+
+// Drops the stored sort keys and rebuilds them in the background. Used when the
+// key format or the settings that shape it change.
+void library_sortkeys_regenerate(void);
 
 // The letter a name is filed under in an A-Z index: 'A' to 'Z' for a Latin
 // name, '#' for the empty names, the punctuation and the digits that the
@@ -507,6 +510,9 @@ char library_index_letter(const char *name);
 // stop sorting too.
 #define LIBRARY_SORT_KEY_MAX 512
 void library_sort_key(const char *name, char *out, size_t out_size);
+
+// Natural (digit-aware) case-insensitive compare: "Mega Man 2" before "Mega Man 10".
+int library_natural_compare(const char *a, const char *b);
 
 // The letter of the strip a key stands for: library_index_letter() answered
 // from the key instead of the name, which the key already carries.

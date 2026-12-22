@@ -20,6 +20,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
 #include "src/system/core/lang.h"
+#include "src/system/library/library.h"
 
 lv_obj_t *ebookmarkspage_screen;
 lv_obj_t *ebookmarkbookpage_screen;
@@ -233,7 +234,7 @@ static void books_free(void) {
 }
 
 static int compare_entries(const void *a, const void *b) {
-	return strcasecmp(((const book_entry_t *)a)->name, ((const book_entry_t *)b)->name);
+	return library_natural_compare(((const book_entry_t *)a)->name, ((const book_entry_t *)b)->name);
 }
 
 static void scan_folder(void) {
