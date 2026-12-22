@@ -4282,9 +4282,7 @@ static void play_btn_event_cb(lv_event_t *e) {
 // jumps of seconds; on a track they are previous/next, Spotify style -- within
 // the first few seconds of a track prev moves to the previous one, later it
 // restarts the current one. Public so the control centre can do exactly this:
-// the same buttons cannot mean two different things in the two places. (The
-// physical side keys stay episode changes on a podcast: see
-// player_key_prev/next.)
+// the same buttons cannot mean two different things in the two places.
 // Previous and next on a stream. True when the press was the stream's: it
 // changed station along the list the station came from, or there was nowhere
 // to go, or the station is still connecting (see apply_connecting()), and it
@@ -4374,7 +4372,7 @@ void player_key_play_pause(void) {
 	apply_playback_status(device_state_toggle_play_pause());
 }
 
-void player_key_next(void) {
+void player_key_next(bool r1_side_next) {
 	if (live_step(1)) {
 		return;
 	}
@@ -4386,18 +4384,16 @@ void player_key_next(void) {
 		return;
 	}
 
-	// The side keys stay previous/next track on a podcast, deliberately. A
-	// book is a single file, so "next track" means nothing there and the keys
-	// become jumps. A podcast sits in a real queue of episodes: if the side
-	// keys also jumped thirty seconds, there would be no way to reach the next
-	// episode without opening the queue. This way both exist -- jumps on
-	// screen, episode change under the finger.
-	if (audiobook_mode) {
+	if (r1_side_next || audiobook_mode) {
 		device_state_t state;
 		device_state_get(&state);
-		audiobook_seek_by((double)audiobook_skip_forward(), &state);
-		update_progress();
-		return;
+		bool podcast_skip = r1_side_next && !state.live && podcastcache_is_episode(state.current_file);
+		if (podcast_skip || audiobook_mode) {
+			int seconds = podcast_skip ? podcast_skip_forward() : audiobook_skip_forward();
+			audiobook_seek_by((double)seconds, &state);
+			update_progress();
+			return;
+		}
 	}
 
 	if (device_state_next(NULL, 0)) {

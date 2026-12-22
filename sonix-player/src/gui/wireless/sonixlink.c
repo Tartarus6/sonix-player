@@ -451,7 +451,7 @@ static void apply_command(const sonixlink_command_t *cmd) {
 		player_refresh_now_playing();
 		break;
 	case SONIXLINK_CMD_NEXT:
-		player_key_next();
+		player_key_next(false);
 		break;
 	case SONIXLINK_CMD_PREV:
 		player_key_prev();

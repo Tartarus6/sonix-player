@@ -1564,9 +1564,11 @@ static void run_mapped_action(keymap_button_t button) {
 	case KEYMAP_ACTION_PREV:
 		gui_notify_key(GUI_KEY_PREV);
 		break;
-	case KEYMAP_ACTION_NEXT:
-		gui_notify_key(GUI_KEY_NEXT);
+	case KEYMAP_ACTION_NEXT: {
+		const sysinfo_model_t *model = sysinfo_model();
+		gui_notify_key(model && strcmp(model->name, "HiBy R1") == 0 ? GUI_KEY_R1_SIDE_NEXT : GUI_KEY_NEXT);
 		break;
+	}
 	case KEYMAP_ACTION_VOLUME_UP:
 		apply_volume_step(KEY_VOLUMEUP);
 		break;
