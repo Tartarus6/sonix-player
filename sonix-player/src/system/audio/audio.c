@@ -9,6 +9,7 @@
 #include "src/system/audio/swvolume.h"
 #include "src/system/audio/eq.h"
 #include "src/system/audio/decimate.h"
+#include "src/system/audio/usbaudio.h"
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
@@ -1375,9 +1376,11 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	// Asked of bluetooth.c and not guessed: it is the side that hears the
 	// AudioSink notifications, and its answer is a read of two booleans.
 	if (bluetooth && !bluetooth_audio_active()) {
-		fprintf(stderr, "audio: '%s' has no sink any more; the jack takes it back\n", device);
+		fprintf(stderr, "audio: '%s' has no sink any more; the wired output takes it back\n", device);
 		audio_set_output_device(NULL);
-		snprintf(device, sizeof(device), "%s", AUDIO_DEFAULT_PCM);
+		// The jack, or the USB-C headphones when they are in (see
+		// audio_set_output_device).
+		audio_get_output_device(device, sizeof(device));
 		bluetooth = false;
 	}
 
@@ -4522,6 +4525,16 @@ void audio_seek(double seconds) {
 // ---------------------------------------------------------------------------
 
 void audio_set_output_device(const char *pcm) {
+	// No device named means "the wired output", and with headphones in the
+	// USB-C port that is the port, not the jack. Bluetooth hands the sound back
+	// this way whenever its headphones go -- disconnected, out of range, or
+	// the radio parked after a minute unused -- and the USB poll only routes on
+	// a plug or an unplug, so naming the jack here would keep the sound there
+	// for good, with the USB-C headphones still plugged in and silent.
+	char usb[32];
+	if ((!pcm || !pcm[0]) && usbaudio_output_pcm(usb, sizeof(usb))) {
+		pcm = usb;
+	}
 	pthread_mutex_lock(&output_lock);
 	char before[sizeof(output_pcm)];
 	snprintf(before, sizeof(before), "%s", output_pcm);
