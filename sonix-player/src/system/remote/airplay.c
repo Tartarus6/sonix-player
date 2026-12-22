@@ -885,9 +885,7 @@ static void service_stop(void) {
 	unlink(PCM_SOCKET);
 	unlink(META_SOCKET);
 
-	// Belt and braces: the playback thread hands it back on the way out, but a
-	// thread that never started would leave the DAC held open.
-	audio_external_end();
+	// Only the playback thread takes the PCM, and it releases it on exit.
 	ring_reset();
 	session_clear();
 }

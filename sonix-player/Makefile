@@ -229,7 +229,7 @@ HOST_OBJS = $(APP_SRCS:src/%.c=build_host/%.o) $(APP_CXX_SRCS:src/%.cpp=build_ho
 TARGET_OBJS = $(APP_SRCS:src/%.c=build_target/%.o) $(APP_CXX_SRCS:src/%.cpp=build_target/%.opp) \
 			  $(LVGL_SRCS:$(LVGL_DIR)/%.c=build_target/lvgl/%.o)
 
-.PHONY: all host target clean compile_commands.json
+.PHONY: all host target clean compile_commands.json test-noise test-noise-playback
 
 all: host compile_commands.json
 
@@ -238,6 +238,25 @@ host: $(HOST_BIN) compile_commands.json
 $(HOST_BIN): $(HOST_OBJS)
 	$(HOST_LD) -o $@ $(HOST_OBJS) $(HOST_LDFLAGS)
 	@echo "Host build complete: Run './$(HOST_BIN)' to start the simulator."
+
+test-noise:
+	@mkdir -p build_host
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I. tools/test_noise_pcm.c src/system/audio/noise_pcm.c -lm -o build_host/test_noise_pcm
+	@for colour in white pink brown; do build_host/test_noise_pcm $$colour || exit; done
+
+NOISE_TEST_OBJS = $(filter-out build_host/main.o,$(HOST_OBJS)) build_host/main_for_test.o build_host/test_noise_playback.o
+
+test-noise-playback: $(NOISE_TEST_OBJS)
+	$(HOST_LD) -o build_host/test_noise_playback $(NOISE_TEST_OBJS) $(HOST_LDFLAGS)
+	build_host/test_noise_playback
+
+build_host/main_for_test.o: src/main.c
+	@mkdir -p $(@D)
+	$(CC) $(HOST_CFLAGS) -Dmain=sonix_main_for_test -c $< -o $@
+
+build_host/test_noise_playback.o: tools/test_noise_playback.c src/system/audio/audio.h src/system/audio/noise_playback.h
+	@mkdir -p $(@D)
+	$(CC) $(HOST_CFLAGS) -c $< -o $@
 
 # The key that opens streaming-keys.bin (src/system/streaming/streamkeys.h),
 # kept outside git and compiled into streamkeys.c. The header is rewritten only

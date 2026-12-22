@@ -14,6 +14,7 @@
 #include "src/system/core/utils.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1151,11 +1152,11 @@ static snd_pcm_t *gapless_take(int channels, int rate, int bits, snd_pcm_uframes
 // are read in open_pcm_device() without external_lock: that pointer is what the
 // retry loop is about to find busy anyway, so a stale read costs at worst one
 // request that was not needed, or one that arrives a moment late.
-static snd_pcm_t *external_pcm;
+static _Atomic(snd_pcm_t *) external_pcm;
 static bool (*external_release_cb)(void);
 // Set when anything else asks for the output while an external source holds
 // it, for a source with no callback to be told through (audio_external_wanted).
-static volatile bool external_wanted;
+static atomic_bool external_wanted;
 // The holder gives way to anyone who asks (audio_external_begin_yielding).
 static bool external_yielding;
 
@@ -1185,6 +1186,7 @@ static void release_external_output(void) {
 
 bool audio_external_wanted(void) { return external_wanted; }
 
+static bool wait_for_yielding_output(void);
 static void bt_seek_probe_cancel(void);
 
 // Which bluealsa plugin the ALSA loader actually mapped, said once.
@@ -3976,6 +3978,10 @@ static void play_file(const char *filepath) {
 		playback_follow(NULL);
 	}
 	release_external_output();
+	if (!wait_for_yielding_output()) {
+		fprintf(stderr, "audio: the yielding source did not release the output\n");
+		return;
+	}
 	auto_set_output();
 
 	if (format == DECODE_FORMAT_UNKNOWN) {
@@ -4573,6 +4579,9 @@ void audio_get_output_device(char *out, size_t out_size) {
 
 static int external_frame_bytes = 4;
 static pthread_mutex_t external_lock = PTHREAD_MUTEX_INITIALIZER;
+// The claim survives a failed route reopen until its writer calls end().
+static bool external_owned;
+static pthread_t external_owner;
 
 // What the open was made on, so a change can be noticed.
 //
@@ -4621,12 +4630,21 @@ static bool external_open_locked(void) {
 
 	pcm_forced_buffer_ms = external_buffer_ms;
 	snd_pcm_uframes_t period = 0;
-	external_pcm = open_pcm_device(external_channels, external_rate, external_bits, &period);
+	snd_pcm_t *pcm = open_pcm_device(external_channels, external_rate, external_bits, &period);
 	pcm_forced_buffer_ms = 0;
 
-	if (!external_pcm) {
+	if (!pcm) {
 		return false;
 	}
+	if (external_yielding) {
+		int err = snd_pcm_nonblock(pcm, 1);
+		if (err < 0) {
+			fprintf(stderr, "audio: cannot make the yielding PCM non-blocking: %s\n", snd_strerror(err));
+			snd_pcm_close(pcm);
+			return false;
+		}
+	}
+	external_pcm = pcm;
 	pcm_device_open = true;
 	external_route = alsa_output_key();
 	audio_get_output_device(external_device, sizeof(external_device));
@@ -4640,36 +4658,34 @@ bool audio_external_begin(int sample_rate, int channels, int bits) {
 // Under external_lock, which it lets go of while it waits. Gives the holder up
 // to `ms` to close the PCM after being asked, and says whether it did.
 static bool external_wait_closed(int ms) {
-	for (int waited = 0; external_pcm && waited < ms; waited += 10) {
+	for (int waited = 0; external_owned && waited < ms; waited += 10) {
 		pthread_mutex_unlock(&external_lock);
 		usleep(10 * 1000);
 		pthread_mutex_lock(&external_lock);
 	}
-	return !external_pcm;
+	return !external_owned;
 }
 
 // How long a holder that gives way is waited for: it notices between two
 // writes, a few tens of milliseconds.
 #define EXTERNAL_YIELD_WAIT_MS 1000
 
-bool audio_external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms) {
-	// A PCM held by gapless occupies the DAC. Callers here want to open one of
-	// their own on the same device, and without this they find it busy right
-	// after a track has ended on its own.
-	gapless_release();
-
+static bool wait_for_yielding_output(void) {
 	pthread_mutex_lock(&external_lock);
-
-	// The metronome holds the output only until someone else wants it: asked,
-	// it closes, and this opens the PCM afresh on this source's own terms.
-	if (external_pcm && external_yielding) {
+	bool ok = true;
+	if (external_owned && external_yielding) {
 		external_wanted = true;
-		external_wait_closed(EXTERNAL_YIELD_WAIT_MS);
+		ok = external_wait_closed(EXTERNAL_YIELD_WAIT_MS);
 	}
+	pthread_mutex_unlock(&external_lock);
+	return ok;
+}
 
-	if (external_pcm) {
-		pthread_mutex_unlock(&external_lock);
-		return true; // already open, and on the same terms
+// Called with external_lock held: the format and ownership are published in
+// the same critical section, and a different writer never inherits them.
+static bool external_claim_locked(int sample_rate, int channels, int bits, int buffer_ms, bool yielding) {
+	if (external_owned) {
+		return false;
 	}
 
 	// One frame is one sample per channel. 24-bit is the odd one out -- ALSA's
@@ -4690,11 +4706,27 @@ bool audio_external_begin_latency(int sample_rate, int channels, int bits, int b
 	external_underruns = 0;
 	external_underrun_logged_ms = 0;
 
+	external_yielding = yielding;
 	bool ok = external_open_locked();
-
+	if (ok) {
+		external_owner = pthread_self();
+		external_owned = true;
+	} else {
+		external_yielding = false;
+	}
 	printf("audio: external source %s (%d Hz, %d ch, %d bits)\n", ok ? "playing" : "COULD NOT OPEN", sample_rate,
 		   channels, bits);
+	return ok;
+}
 
+bool audio_external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms) {
+	gapless_release();
+	pthread_mutex_lock(&external_lock);
+	if (external_owned && external_yielding) {
+		external_wanted = true;
+		external_wait_closed(EXTERNAL_YIELD_WAIT_MS);
+	}
+	bool ok = external_claim_locked(sample_rate, channels, bits, buffer_ms, false);
 	pthread_mutex_unlock(&external_lock);
 	return ok;
 }
@@ -4707,7 +4739,7 @@ bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int 
 	// Asked without external_lock held, as local playback asks: the AirPlay
 	// side takes its own locks to hand the PCM back.
 	pthread_mutex_lock(&external_lock);
-	bool held = external_pcm != NULL;
+	bool held = external_owned;
 	pthread_mutex_unlock(&external_lock);
 	if (held) {
 		release_external_output();
@@ -4733,13 +4765,14 @@ bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int 
 		paused_release_wanted = false;
 	}
 
-	if (!audio_external_begin_latency(sample_rate, channels, bits, buffer_ms)) {
-		return false;
-	}
+	gapless_release();
 	pthread_mutex_lock(&external_lock);
-	external_yielding = external_pcm != NULL;
+	// Local playback publishes PLAYING before it waits for a yielding PCM.
+	// Checking here prevents a late tool start after that wait has finished.
+	bool ok = audio_get_status() != AUDIO_STATUS_PLAYING &&
+			  external_claim_locked(sample_rate, channels, bits, buffer_ms, true);
 	pthread_mutex_unlock(&external_lock);
-	return true;
+	return ok;
 }
 
 // Under external_lock. Re-opens when the headphones have moved, and says
@@ -4812,10 +4845,14 @@ static bool external_wait_room(long *last_progress_ms) {
 	return true;
 }
 
+// Yielding sources give up on a stalled chunk instead of keeping a new
+// playback source (or their own Stop button) waiting on the PCM indefinitely.
+#define EXTERNAL_YIELD_WRITE_MS 150
+
 int audio_external_write(const void *frames, int count) {
 	pthread_mutex_lock(&external_lock);
 
-	if (!external_pcm || count <= 0) {
+	if (!external_owned || !pthread_equal(external_owner, pthread_self()) || !external_pcm || count <= 0) {
 		pthread_mutex_unlock(&external_lock);
 		return 0;
 	}
@@ -4830,7 +4867,11 @@ int audio_external_write(const void *frames, int count) {
 
 	int written = 0;
 	long last_progress_ms = log_ms();
+	long begin_ms = last_progress_ms;
 	while (written < count) {
+		if (external_yielding && (audio_external_wanted() || log_ms() - begin_ms >= EXTERNAL_YIELD_WRITE_MS)) {
+			break;
+		}
 		const void *chunk = (const char *)frames + (size_t)written * external_frame_bytes;
 		if (pcm_takes_s24(external_pcm, external_bits)) {
 			chunk = s24_from_s32(&external_s24, chunk, (size_t)(count - written) * (size_t)external_channels);
@@ -4842,6 +4883,12 @@ int audio_external_write(const void *frames, int count) {
 			continue;
 		}
 		if (got == 0 || got == -EAGAIN) {
+			if (external_yielding) {
+				if (snd_pcm_wait(external_pcm, 20) > 0) {
+					usleep(1000); // some plugins report ready before accepting a write
+				}
+				continue;
+			}
 			// No room. A bluealsa PCM is opened non-blocking (open_pcm_device),
 			// so the wait that paces the source to real time happens here; the
 			// rest of the chunk is not dropped.
@@ -4863,6 +4910,9 @@ int audio_external_write(const void *frames, int count) {
 			continue;
 		}
 		if (got == -ESTRPIPE) {
+			if (external_yielding) {
+				break; // don't block handoff waiting for a suspended device
+			}
 			while (snd_pcm_resume(external_pcm) == -EAGAIN) {
 				usleep(100 * 1000);
 			}
@@ -4880,11 +4930,14 @@ int audio_external_write(const void *frames, int count) {
 void audio_external_end(void) {
 	pthread_mutex_lock(&external_lock);
 
-	if (external_pcm) {
-		snd_pcm_drop(external_pcm);
-		snd_pcm_close(external_pcm);
-		external_pcm = NULL;
-		pcm_device_open = false;
+	if (external_owned && pthread_equal(external_owner, pthread_self())) {
+		if (external_pcm) {
+			snd_pcm_drop(external_pcm);
+			snd_pcm_close(external_pcm);
+			external_pcm = NULL;
+			pcm_device_open = false;
+		}
+		external_owned = false;
 		external_yielding = false;
 		external_route = -1;
 		external_device[0] = '\0';

@@ -173,16 +173,22 @@ static void *clicker_main(void *unused) {
 
 		uint64_t before = now_us();
 		int written = audio_external_write(out, CHUNK);
+		if (written != CHUNK) {
+			if (!stop_flag && !audio_external_wanted()) {
+				fprintf(stderr, "metronome: audio output stopped accepting frames\n");
+			}
+			break;
+		}
 		uint64_t written_at = now_us();
 		frame += CHUNK;
 		uint64_t frame_us = frame * 1000000u / RATE;
-		if (written > 0 && written_at - before >= 1000) {
+		if (written_at - before >= 1000) {
 			// The output made the write wait: it is keeping time, and the
 			// clock below follows it.
 			origin_us = written_at - frame_us + (uint64_t)BUFFER_MS * 1000u;
 		} else if (origin_us + frame_us > written_at + (uint64_t)BUFFER_MS * 1000u) {
-			// An output that takes everything at once, or none at all: real
-			// time is kept here instead, one buffer ahead at most.
+			// An output that takes everything at once: real time is kept
+			// here instead, one buffer ahead at most.
 			uint64_t lead = origin_us + frame_us - written_at - (uint64_t)BUFFER_MS * 1000u;
 			usleep((useconds_t)lead);
 			written_at += lead;
