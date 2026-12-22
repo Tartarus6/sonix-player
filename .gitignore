@@ -43,3 +43,7 @@ sonix-packer/r1_original.upt
 sonix-packer/sonix_launch
 
 sonix-player/tmp/
+sonix-player/usr
+
+# Ignore the scan_folders.txt file created when running on the host system for testing
+sonix-player/scan_folders.txt

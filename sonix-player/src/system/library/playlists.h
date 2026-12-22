@@ -132,9 +132,9 @@ typedef struct {
 	bool exists; // a playlist already answers to `name`: importing replaces it
 } playlists_candidate_t;
 
-// Fills `out` with at most `max` importable playlists, by name. Returns how
-// many were written.
-int playlists_importable(playlists_candidate_t *out, int max);
+// Fills `out` with importable playlists, by name. Returns how many were written.
+// This will allocate memory for `out`, so make sure it's freed and unused before calling.
+int playlists_importable(playlists_candidate_t **out);
 
 // Up to this many of a playlist's unresolved entries are named in its report.
 // A list that matches nothing would otherwise be a page of file names.
