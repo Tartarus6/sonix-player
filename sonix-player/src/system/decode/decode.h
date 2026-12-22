@@ -46,12 +46,25 @@ typedef enum {
 	// Monkey's Audio: .ape files, 8 to 24 bit, every compression level. The
 	// codec is FFmpeg's, compiled in; see apedec.h.
 	DECODE_FORMAT_APE,
+	// Tracker modules: .mod, .xm, .s3m, .it and the rest libopenmpt plays, compiled
+	// in. Rendered here and played once through, up to where the song would
+	// start over; see moddec.h.
+	DECODE_FORMAT_MODULE,
+	// Standard MIDI files: .mid, .midi, .kar, .rmi, rendered with a SoundFont
+	// from the card; see mididec.h.
+	DECODE_FORMAT_MIDI,
 } decode_format_t;
 
 typedef struct decoder decoder_t;
 
 // Determine which decoder (if any) handles this file, based on its extension.
 decode_format_t decode_detect_format(const char *filepath);
+
+// True for a name one of the synthesised formats takes (a tracker module or a
+// MIDI file). These come in too many extensions, and one naming habit with no
+// extension at all, for the lists of playable names to spell them out: the
+// lists ask this instead.
+bool decode_is_synth_name(const char *name);
 
 // The length of the file in whole seconds, or -1 when it cannot be had
 // cheaply (unknown format, or a decoder that will not open it).

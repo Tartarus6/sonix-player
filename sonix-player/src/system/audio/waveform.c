@@ -434,7 +434,10 @@ static wave_build_t build(const char *path, uint8_t *bars) {
 	if (format == DECODE_FORMAT_UNKNOWN && sndfile_available()) {
 		format = DECODE_FORMAT_SNDFILE;
 	}
-	if (format == DECODE_FORMAT_UNKNOWN) {
+	// A module or a MIDI file is synthesised, not read: its shape would cost a
+	// second rendering of the whole song, on a core already busy rendering it
+	// once for the speaker.
+	if (format == DECODE_FORMAT_UNKNOWN || format == DECODE_FORMAT_MODULE || format == DECODE_FORMAT_MIDI) {
 		return WAVE_BUILD_UNAVAILABLE;
 	}
 	decoder_t *dec = decoder_open(path, format);

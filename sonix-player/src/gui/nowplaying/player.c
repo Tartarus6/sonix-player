@@ -13,6 +13,8 @@
 #include "src/gui/nowplaying/cover.h"
 #include "src/gui/nowplaying/coverloader.h"
 #include "src/gui/nowplaying/lyricsearch.h"
+#include "src/gui/nowplaying/midiview.h"
+#include "src/gui/nowplaying/patternview.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/confirm.h"
@@ -39,6 +41,7 @@
 #include "src/system/bluetooth/btreceiver.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
+#include "src/system/decode/decode.h"
 #include "src/system/library/library.h"
 #include "src/system/library/lrclib.h"
 #include "src/system/library/lyrics.h"
@@ -934,11 +937,39 @@ static void prefetch_next_cover(void);
 // of its own over the blurred copy -- and the artwork arrives on a worker, so
 // whatever the arrangement did when it was set up would be undone the moment a
 // cover landed.
+// The patterns start below the back chevron that floats over the cover's top
+// left corner (see switcher.c: BACK_BTN_PLAYER_TOP and the button's size).
+#define PATTERNVIEW_TOP 76
+
+static void cover_show(bool have_cover);
+
+// The pattern view started or stopped wanting the cover's place: a module
+// came on or went off, or the setting was switched.
+static void patternview_changed_cb(void) { cover_show(current_cover.pixels != NULL); }
+
 static void cover_show(bool have_cover) {
 	if (!cover_img) {
 		return;
 	}
 	bool studio = layout_studio_now;
+	// A module's patterns, or a MIDI file's channels, stand in the cover's
+	// place, picture or not -- but not in Studio, where the sleeve is a framed
+	// picture over its own blur.
+	bool patterns = patternview_wanted() && !studio;
+	bool channels = midiview_wanted() && !studio;
+	patternview_set_visible(patterns);
+	midiview_set_visible(channels);
+	if (patterns || channels) {
+		lv_obj_set_hidden(cover_img, true);
+		if (cover_placeholder_icon) {
+			lv_obj_set_hidden(cover_placeholder_icon, true);
+		}
+		// The view is black whatever the theme: the chevron over it is the
+		// light one it has over a cover.
+		back_btn_over_cover(true);
+		return;
+	}
+	back_btn_over_cover(chrome_over_cover);
 	if (have_cover && !studio) {
 		lv_obj_set_hidden(cover_img, false);
 	} else {
@@ -1841,6 +1872,9 @@ static void lyrics_progress_apply(int32_t progress) {
 	}
 	lyrics_shift(cover_img, away);
 	lyrics_shift(cover_placeholder_icon, away);
+	// The patterns or the channels standing in for the cover go with it.
+	lyrics_shift(patternview_obj(), away);
+	lyrics_shift(midiview_obj(), away);
 	if (!layout_alt_now) {
 		return; // the names stay in their row below the sleeve
 	}
@@ -3023,8 +3057,13 @@ static void update_layout(const device_state_t *state) {
 	// a file, a cached Qobuz or Tidal track, a podcast, a book, a station.
 	bool local = playing_local_file(state);
 	bool lyrics = lyrics_wanted && local;
-	bool studio = layout_choice == PLAYER_LAYOUT_STUDIO;
-	bool wave = layout_choice == PLAYER_LAYOUT_ALTERNATIVE && local;
+	// A module or a MIDI file always gets the standard arrangement, whatever
+	// is chosen: it is the one with room for the patterns or the channels, and
+	// Studio's blur and Alternative's waveform are work the processor needs
+	// for the synthesis. The choice itself is kept for the next song.
+	bool synth = local && decode_is_synth_name(state->current_file);
+	bool studio = layout_choice == PLAYER_LAYOUT_STUDIO && !synth;
+	bool wave = layout_choice == PLAYER_LAYOUT_ALTERNATIVE && local && !synth;
 	bool alt = wave;
 
 	if (studio == layout_studio_now && alt == layout_alt_now && wave == layout_wave_now && lyrics == lyrics_allowed &&
@@ -3326,6 +3365,9 @@ static void reload_cover(const char *filepath) {
 static void refresh_cover(const char *filepath) {
 	if (!cover_img)
 		return;
+
+	patternview_track(filepath);
+	midiview_track(filepath);
 
 	snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", filepath ? filepath : "");
 
@@ -3950,9 +3992,17 @@ static void update_format_label(const device_state_t *state) {
 	// either AAC or ALAC, and those read as two different things under a
 	// cover. When the decoder has no name to give -- the libsndfile formats --
 	// the extension still serves.
-	char codec[16] = "";
+	char codec[48] = "";
 	audio_get_stream_codec(codec, sizeof(codec));
 	const char *name = codec[0] ? codec : kind;
+
+	// A module or a MIDI file is rendered here: "16/44.1" would describe the
+	// synthesiser's output, not anything in the file. Its format alone --
+	// "Impulse Tracker 2.14", "MIDI" -- says what the file is.
+	if (decode_is_synth_name(state->current_file)) {
+		lv_label_set_text(format_label, name);
+		return;
+	}
 
 	// A lossy format has no bit depth of its own: "16/44.1 MP3" describes the
 	// PCM leaving the decoder, not the file, and is equally true of a 96 kbps
@@ -4566,6 +4616,11 @@ static void smooth_timer_cb(lv_timer_t *timer) {
 	}
 	wave_preview(seconds);
 	lyrics_follow(seconds);
+	// The patterns and the channels show what is heard, which is behind the
+	// position by whatever the output still has queued.
+	double heard = seconds - audio_get_output_delay();
+	patternview_follow(heard > 0.0 ? heard : 0.0);
+	midiview_follow(heard > 0.0 ? heard : 0.0);
 }
 
 static void progress_slider_timer_cb(lv_timer_t *timer) {
@@ -5512,6 +5567,14 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_style_image_recolor(cover_placeholder_icon, theme()->text_secondary, 0);
 	lv_obj_set_style_image_recolor_opa(cover_placeholder_icon, LV_OPA_COVER, 0);
 	lv_obj_center(cover_placeholder_icon);
+
+	// A module's patterns, in the cover's place when that is switched on. Built
+	// here, above the picture and below the badges, the title pills and the
+	// lyrics, which sit on it as they sit on a cover.
+	patternview_build(cover_panel, cover_size, cover_size, PATTERNVIEW_TOP);
+	patternview_set_changed_cb(patternview_changed_cb);
+	midiview_build(cover_panel, cover_size, cover_size, PATTERNVIEW_TOP);
+	midiview_set_changed_cb(patternview_changed_cb);
 
 	// Where the title and the star go in the alternative layout: two pills in
 	// one bottom corner of the sleeve and a disc in the other. Built empty and

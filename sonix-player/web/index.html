@@ -606,6 +606,11 @@ var CARD = "/data/mnt/sd_0/";
    has spent four minutes uploading. */
 var AUDIO     = ["ISO","DFF","DSF","DTS","APE","FLAC","AIF","AIFF","WAV","M4A","AAC",
                  "MP2","MP3","OGG","OGA","WMA","OPUS","DSD","WV","MPC","TAK","TTA"];
+/* Tracker modules and MIDI, the common names: the player takes more (see
+   moddec.c), and those only miss the music icon here. */
+var SYNTH     = ["MOD","XM","S3M","IT","MPTM","MO3","MED","OKT","669","MTM","STM","ULT","FAR","DBM","DIGI","PTM",
+                 "UMX","SYMMOD","MID","MIDI","KAR","RMI"];
+var SOUNDFONT = ["SF2","SF3"];
 var AUDIOBOOK = ["M4B","AA","AAX"];
 var PLAYLIST  = ["M3U","M3U8","CUE"];
 var IMAGE     = ["BMP","PNG","JPG","JPEG","GIF","WEBP"];
@@ -647,7 +652,7 @@ function ext(name) {
 function glyphFor(entry) {
   if (entry.dir) { return "folder"; }
   var e = ext(entry.name);
-  if (AUDIO.indexOf(e) >= 0)     { return "music"; }
+  if (AUDIO.indexOf(e) >= 0 || SYNTH.indexOf(e) >= 0) { return "music"; }
   if (AUDIOBOOK.indexOf(e) >= 0) { return "audiobook"; }
   if (PLAYLIST.indexOf(e) >= 0)  { return "file-playlist"; }
   if (IMAGE.indexOf(e) >= 0)     { return "image"; }
@@ -660,7 +665,7 @@ function glyphFor(entry) {
 
 function isKnown(name) {
   var e = ext(name);
-  return AUDIO.concat(AUDIOBOOK, PLAYLIST, IMAGE, TEXT, FIRMWARE, GAME, EBOOK, FONT).indexOf(e) >= 0;
+  return AUDIO.concat(SYNTH, SOUNDFONT, AUDIOBOOK, PLAYLIST, IMAGE, TEXT, FIRMWARE, GAME, EBOOK, FONT).indexOf(e) >= 0;
 }
 
 /* The player's own way of putting a size on screen. */

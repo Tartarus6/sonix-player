@@ -27,6 +27,7 @@
 #include "src/gui/shell/toast.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/decode/decode.h"
 #include "src/system/device/system.h"
 #include "src/system/library/library.h"
 #include "src/system/playback/playlist.h"
@@ -186,7 +187,7 @@ static const lv_image_dsc_t *glyph_for(const entry_t *entry) {
 		return &icon_folder;
 	}
 	const char *ext = ext_of(entry->name);
-	if (ext_in(ext, EXT_AUDIO)) {
+	if (ext_in(ext, EXT_AUDIO) || decode_is_synth_name(entry->name)) {
 		return &icon_files_music;
 	}
 	if (ext_in(ext, EXT_AUDIOBOOK)) {

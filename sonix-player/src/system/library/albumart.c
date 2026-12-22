@@ -1115,7 +1115,9 @@ static bool find_first_track(const char *dirpath, char *out_name, size_t out_siz
 		// Only the formats that can carry a picture. A plain WAV is detected as
 		// no decoder's format (audio.c plays it itself) but carries one in its
 		// ID3 chunk, see read_embedded().
-		if (decode_detect_format(de->d_name) == DECODE_FORMAT_UNKNOWN && !has_extension(de->d_name, ".wav"))
+		// Modules and MIDI files have no place for one either.
+		decode_format_t format = decode_detect_format(de->d_name);
+		if ((format == DECODE_FORMAT_UNKNOWN && !has_extension(de->d_name, ".wav")) || format == DECODE_FORMAT_MODULE || format == DECODE_FORMAT_MIDI)
 			continue;
 
 		if (!found || strcasecmp(de->d_name, out_name) < 0) {

@@ -59,11 +59,11 @@ endif
 #                               card produces routinely.
 CFLAGS = -O3 -g -Wall -MMD -MP -D_FILE_OFFSET_BITS=64 -I. -I$(LVGL_DIR) -DLV_CONF_INCLUDE_SIMPLE=1 -DGB_CORE=1
 # On the host the audio libraries are the system ones (libopusfile-dev,
-# libwavpack-dev); on the target they are the ones this Makefile builds below.
+# libwavpack-dev, libopenmpt-dev); on the target they are the ones this Makefile builds below.
 # opusfile.h includes <opus_multistream.h> unprefixed, so the opus/ directory
 # has to be among the -I in both cases.
 HOST_CFLAGS = $(CFLAGS) -DHOST_BUILD=1 $(shell sdl2-config --cflags) $(shell pkg-config --cflags freetype2) \
-			  $(shell pkg-config --cflags opusfile wavpack)
+			  $(shell pkg-config --cflags opusfile wavpack libopenmpt)
 # -include glibc_compat.h must enter EVERY translation unit of the target
 # build: it carries the .symver lines that keep five maths functions on the
 # names the device's glibc 2.22 knows, and a .symver applies only to its own
@@ -151,7 +151,7 @@ TARGET_CXXFLAGS = $(TARGET_CFLAGS) $(GB_CFLAGS)
 # distributions do not ship, and the link fails with "cannot find -lstdc++".
 GB_LDFLAGS = -static-libstdc++ -static-libgcc
 HOST_LDFLAGS = $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell pkg-config --libs freetype2) \
-			   $(shell pkg-config --libs opusfile wavpack)
+			   $(shell pkg-config --libs opusfile wavpack libopenmpt)
 #
 # --gc-sections: the other half of -ffunction-sections (see TARGET_CFLAGS).
 TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lm -ldl -lasound \
@@ -173,6 +173,7 @@ FREETYPE_PREFIX = $(CURDIR)/freetype-target
 #
 #   libogg + libopus + opusfile -> .opus (src/system/decode/opusdec.c)
 #   libwavpack                  -> .wv   (src/system/decode/wavpackdec.c)
+#   libopenmpt                  -> tracker modules (src/system/decode/moddec.c)
 #
 # The configure options below were settled against these versions.
 # ALAC is not here: its decoder is a single file under src/system/decode/alac/.
@@ -206,9 +207,16 @@ WAVPACK_URL_MIRROR = https://github.com/dbry/WavPack/releases/download/$(WAVPACK
 WAVPACK_SRC = $(CURDIR)/wavpack-$(WAVPACK_VER)
 WAVPACK_LIB = $(AUDIO_PREFIX)/lib/libwavpack.a
 
+OPENMPT_VER = 0.8.10
+OPENMPT_TARBALL = libopenmpt-$(OPENMPT_VER)+release.makefile.tar.gz
+OPENMPT_URL = https://lib.openmpt.org/files/libopenmpt/src/$(OPENMPT_TARBALL)
+OPENMPT_URL_MIRROR = https://github.com/OpenMPT/openmpt/archive/refs/tags/libopenmpt-$(OPENMPT_VER).tar.gz
+OPENMPT_SRC = $(CURDIR)/libopenmpt-$(OPENMPT_VER)
+OPENMPT_LIB = $(AUDIO_PREFIX)/lib/libopenmpt.a
+
 # The order matters: with static libraries the linker resolves left to right,
 # and opusfile calls opus which calls ogg.
-AUDIO_LIBS = $(OPUSFILE_LIB) $(OPUS_LIB) $(OGG_LIB) $(WAVPACK_LIB)
+AUDIO_LIBS = $(OPUSFILE_LIB) $(OPUS_LIB) $(OGG_LIB) $(WAVPACK_LIB) $(OPENMPT_LIB)
 
 
 # Source files. src/gb holds a .c as well (the miniz shell) alongside the C++
@@ -402,7 +410,8 @@ clean:
 # The bundled libraries and their extracted sources. The downloaded tarballs stay.
 .PHONY: libs-clean
 libs-clean:
-	rm -rf $(FREETYPE_PREFIX) $(AUDIO_PREFIX) $(FREETYPE_SRC) $(OGG_SRC) $(OPUS_SRC) $(OPUSFILE_SRC) $(WAVPACK_SRC)
+	rm -rf $(FREETYPE_PREFIX) $(AUDIO_PREFIX) $(FREETYPE_SRC) $(OGG_SRC) $(OPUS_SRC) $(OPUSFILE_SRC) $(WAVPACK_SRC) \
+		$(OPENMPT_SRC)
 
 # Make sure the cross compiler is built before trying to make any of the target
 # objects with it.
@@ -510,6 +519,54 @@ $(WAVPACK_LIB): $(CROSS_CC)
 		$(CROSS_TOOLS)
 	$(CROSS_PATH) $(MAKE) -C $(WAVPACK_SRC)
 	$(CROSS_PATH) $(MAKE) -C $(WAVPACK_SRC) install
+
+# libopenmpt from its plain-Makefile source package: no configure, and none
+# of the optional libraries. MO3 files still play -- their MP3 and Vorbis
+# samples go through the minimp3 and stb_vorbis copies inside libopenmpt. Only
+# the static library is built: no openmpt123, no examples, no test suite.
+#
+# NO_MINIZ: libopenmpt's own copy of miniz defines the same symbols as the one
+# the Game Boy core carries (src/gb/miniz), and the link fails on the
+# duplicates. Without it libopenmpt has no inflate, which costs the J2B format
+# (Jazz Jackrabbit 2) and nothing else; moddec.c leaves .j2b out.
+#
+# It is C++, and is compiled with exceptions, which it uses; the player's own
+# C++ (the Game Boy core) is not, and the two meet only through libopenmpt's C
+# API. libstdc++ is linked statically already (see GB_LDFLAGS).
+#
+# libopenmpt calls powf and other functions glibc 2.27 gave new versions the
+# device's 2.22 does not have, so its objects get glibc_compat.h too, exactly
+# as the player's own do -- C and C++ alike.
+#
+# The flags go in through the environment, not on the make command line: its
+# Makefile appends its own (the C++ standard, the include paths) to CFLAGS and
+# CXXFLAGS, and a command-line value would replace them instead.
+#
+# The tarball is unpacked into a directory of its own with its top level
+# stripped, so the GitHub archive of the same tag, whose top directory is named
+# differently, builds the same way.
+OPENMPT_FLAGS = $(LIB_CFLAGS) -include $(CURDIR)/src/system/core/glibc_compat.h
+OPENMPT_ENV = $(CROSS_PATH) CC=$(CROSS_CC) CXX=$(CROSS_CXX) \
+			  AR=$(ROCKBOX_TOOLCHAIN_DIR)/bin/mipsel-rockbox-linux-gnu-ar \
+			  CFLAGS="$(OPENMPT_FLAGS)" CXXFLAGS="$(OPENMPT_FLAGS)"
+OPENMPT_MAKE = CONFIG=gcc OPTIMIZE=none STATIC_LIB=1 SHARED_LIB=0 EXAMPLES=0 OPENMPT123=0 TEST=0 \
+			   NO_ZLIB=1 NO_MINIZ=1 NO_MPG123=1 NO_OGG=1 NO_VORBIS=1 NO_VORBISFILE=1 \
+			   NO_PORTAUDIO=1 NO_PORTAUDIOCPP=1 NO_PULSEAUDIO=1 NO_SDL2=1 NO_FLAC=1 NO_SNDFILE=1 \
+			   PREFIX=$(AUDIO_PREFIX)
+# Changes of ours to libopenmpt, applied to the extracted source before it is
+# built (patches/libopenmpt/*.patch, -p1 from the source's top). A changed
+# patch rebuilds the library.
+OPENMPT_PATCHES = $(sort $(wildcard $(CURDIR)/patches/libopenmpt/*.patch))
+
+$(OPENMPT_LIB): $(CROSS_CC) $(OPENMPT_PATCHES)
+	@echo "Building static libopenmpt $(OPENMPT_VER) for the target..."
+	@if [ ! -f $(OPENMPT_TARBALL) ]; then \
+		wget -O $(OPENMPT_TARBALL) $(OPENMPT_URL) || wget -O $(OPENMPT_TARBALL) $(OPENMPT_URL_MIRROR); \
+	fi
+	rm -rf $(OPENMPT_SRC) && mkdir -p $(OPENMPT_SRC) && tar xf $(OPENMPT_TARBALL) -C $(OPENMPT_SRC) --strip-components=1
+	@for p in $(OPENMPT_PATCHES); do echo "  patching: $$(basename $$p)"; patch -d $(OPENMPT_SRC) -p1 --forward < $$p || exit 1; done
+	$(OPENMPT_ENV) $(MAKE) -C $(OPENMPT_SRC) $(OPENMPT_MAKE)
+	$(OPENMPT_ENV) $(MAKE) -C $(OPENMPT_SRC) $(OPENMPT_MAKE) install
 
 # Header dependencies recorded by -MMD (see CFLAGS). The dashes keep make quiet
 # on the first build, when no .d files exist yet. The C++ objects end in .opp

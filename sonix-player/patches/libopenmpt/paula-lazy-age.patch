@@ -1,0 +1,140 @@
+# Sonix: the Amiga (Paula) emulation without ageing every BLEP on every clock
+# step, and with the per-step functions inlined; see the comments it adds.
+# Same output, bit for bit; a fraction of the work.
+
+diff -ru a/soundlib/Paula.cpp b/soundlib/Paula.cpp
+--- a/soundlib/Paula.cpp
++++ b/soundlib/Paula.cpp
+@@ -280,21 +280,6 @@
+ }
+ 
+ 
+-void State::InputSample(int16 sample)
+-{
+-	if(sample != globalOutputLevel)
+-	{
+-		// Start a new blep: level is the difference, age (or phase) is 0 clocks.
+-		firstBlep = (firstBlep - 1u) % MAX_BLEPS;
+-		if(activeBleps < std::size(blepState))
+-			activeBleps++;
+-		blepState[firstBlep].age = 0;
+-		blepState[firstBlep].level = sample - globalOutputLevel;
+-		globalOutputLevel = sample;
+-	}
+-}
+-
+-
+ // Return output simulated as series of bleps
+ int State::OutputSample(const BlepArray &WinSincIntegral)
+ {
+@@ -303,7 +288,7 @@
+ 	for(uint32 i = firstBlep; i != lastBlep; i++)
+ 	{
+ 		const auto &blep = blepState[i % MAX_BLEPS];
+-		output -= WinSincIntegral[blep.age] * blep.level;
++		output -= WinSincIntegral[static_cast<uint16>(clock - blep.birth)] * blep.level;
+ 	}
+ #ifdef MPT_INTMIXER
+ 	output /= (1 << (Paula::BLEP_SCALE - 2));	// - 2 to compensate for the fact that we reduced the input sample bit depth
+@@ -314,20 +299,6 @@
+ 
+ 
+ // Advance the simulation by given number of clock ticks
+-void State::Clock(int cycles)
+-{
+-	uint32 lastBlep = firstBlep + activeBleps;
+-	for(uint32 i = firstBlep; i != lastBlep; i++)
+-	{
+-		auto &blep = blepState[i % MAX_BLEPS];
+-		blep.age += static_cast<uint16>(cycles);
+-		if(blep.age >= Paula::BLEP_SIZE)
+-		{
+-			activeBleps = static_cast<uint16>(i - firstBlep);
+-			return;
+-		}
+-	}
+-}
+ 
+ }
+ 
+diff -ru a/soundlib/Paula.h b/soundlib/Paula.h
+--- a/soundlib/Paula.h
++++ b/soundlib/Paula.h
+@@ -15,6 +15,8 @@
+ #include "Snd_defs.h"
+ #include "Mixer.h"
+ 
++#include <iterator>  // Sonix: std::size, for InputSample defined here
++
+ OPENMPT_NAMESPACE_BEGIN
+ 
+ namespace Paula
+@@ -58,10 +60,16 @@
+ 	// Hence 128 is chosen as a tradeoff between quality and memory consumption.
+ 	static constexpr uint16 MAX_BLEPS = 128;
+ 
++	// Sonix: a BLEP keeps the clock it started at rather than its age. Ageing
++	// every active BLEP on every step of the clock -- many times per output
++	// sample, for up to MAX_BLEPS of them -- was most of the cost of the
++	// emulation on a small CPU; the age is now worked out where it is used,
++	// as clock - birth. 16 bits wrap, but no BLEP lives anywhere near 65536
++	// clocks (BLEP_SIZE is 2048), so the difference is always its age.
+ 	struct Blep
+ 	{
+ 		int16 level;
+-		uint16 age;
++		uint16 birth;
+ 	};
+ 
+ public:
+@@ -70,15 +78,48 @@
+ private:
+ 	uint16 activeBleps = 0, firstBlep = 0;  // Count of simultaneous bleps to keep track of
+ 	int16 globalOutputLevel = 0;            // The instantenous value of Paula output
++	uint16 clock = 0;                       // Sonix: Paula clocks so far, modulo 65536
+ 	Blep blepState[MAX_BLEPS];
+ 
+ public:
+ 	State(uint32 sampleRate = 48000);
+ 
+ 	void Reset();
+-	void InputSample(int16 sample);
+ 	int OutputSample(const BlepArray &WinSincIntegral);
+-	void Clock(int cycles);
++
++	// Sonix: both defined here rather than in Paula.cpp, so that they are
++	// inlined into the mixer's loop, which calls them for every step of the
++	// Paula clock -- some twenty times per output sample per channel. Out of
++	// line, the call cost more than the work.
++	MPT_FORCEINLINE void InputSample(int16 sample)
++	{
++		if(sample != globalOutputLevel)
++		{
++			// Start a new blep: level is the difference, age (or phase) is 0 clocks.
++			firstBlep = (firstBlep - 1u) % MAX_BLEPS;
++			if(activeBleps < std::size(blepState))
++				activeBleps++;
++			blepState[firstBlep].birth = clock;
++			blepState[firstBlep].level = sample - globalOutputLevel;
++			globalOutputLevel = sample;
++		}
++	}
++
++	// Sonix: the BLEPs run from the newest at firstBlep to the oldest, so the
++	// ones that have lived their full length are always the last few: they are
++	// dropped from that end, and nothing else is touched. Same result as ageing
++	// each one and cutting the list at the first that is too old.
++	MPT_FORCEINLINE void Clock(int cycles)
++	{
++		clock = static_cast<uint16>(clock + cycles);
++		while(activeBleps)
++		{
++			const auto &oldest = blepState[(firstBlep + activeBleps - 1u) % MAX_BLEPS];
++			if(static_cast<uint16>(clock - oldest.birth) < Paula::BLEP_SIZE)
++				break;
++			activeBleps--;
++		}
++	}
+ };
+ 
+ }

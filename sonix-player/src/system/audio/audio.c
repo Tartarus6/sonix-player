@@ -1,8 +1,10 @@
 #include "audio.h"
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/bluetooth/bluetooth.h"
+#include "src/system/core/lang.h"
 #include "src/system/decode/decode.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/decode/mididec.h"
 #include "src/system/decode/sndfile.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/audio/speed.h"
@@ -12,6 +14,7 @@
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
+#include "src/gui/shell/gui.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -574,6 +577,21 @@ static void report_position(double seconds) {
 	}
 }
 
+// How far behind the position reported above the sound is: what is queued in
+// the device -- up to most of a second with the deep buffer here, and the
+// link's own delay on Bluetooth. The position is what has been written; what
+// is heard is this much earlier. Taken after every write of the synthesised
+// formats' path, read by views that must show what is heard. Caller holds
+// audio_mutex.
+static double output_delay_secs;
+
+static void note_output_delay(snd_pcm_t *pcm, int rate) {
+	snd_pcm_sframes_t queued = 0;
+	if (pcm && rate > 0 && snd_pcm_delay(pcm, &queued) == 0 && queued >= 0) {
+		output_delay_secs = (double)queued / (double)rate;
+	}
+}
+
 // Playback speed, for audiobooks. It lives here rather than being handed in
 // with the track because it can be changed while one is playing, from the
 // player's own pop-over. 1.0 is untouched and costs nothing: speed.c bypasses
@@ -603,7 +621,7 @@ static int stream_dsd_multiple = 0;
 // decoder_is_lossy() -- and is described by bitrate instead.
 static int stream_bitrate_kbps = 0;
 static bool stream_lossy = false;
-static char stream_codec[16] = "";
+static char stream_codec[48] = ""; // long enough for a tracker's name and version
 
 // Little-endian readers for the header fields.
 static uint16_t le16(const unsigned char *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -3083,6 +3101,7 @@ static void play_wav_file(const char *filepath) {
 		host_pace(written, info.sample_rate);
 		pthread_mutex_lock(&audio_mutex);
 		report_position((double)bytes_played / bytes_per_sec);
+		note_output_delay(pcm_handle, info.sample_rate);
 		pthread_mutex_unlock(&audio_mutex);
 	}
 
@@ -3168,6 +3187,36 @@ static int bluetooth_decimation(int sample_rate, int channels, int out_bits, boo
 }
 
 static void play_decoded_file(const char *filepath, decode_format_t format) {
+	// A MIDI file is notes and no sound. Without a SoundFont it opens and plays
+	// as silence, so it is not started at all, and the popup says where a
+	// SoundFont goes.
+	if (format == DECODE_FORMAT_MIDI) {
+		char soundfont[600];
+		if (!mididec_find_soundfont(filepath, soundfont, sizeof(soundfont))) {
+			fprintf(stderr, "Audio: no SoundFont to play %s\n", filepath);
+			gui_notify_popup("midi_no_soundfont");
+			pthread_mutex_lock(&audio_mutex);
+			audio_command = AUDIO_CMD_STOP;
+			playback_status = AUDIO_STATUS_STOPPED;
+			pthread_mutex_unlock(&audio_mutex);
+			return;
+		}
+		// Nor with a SoundFont too big for the memory there is: the load is
+		// not even tried, and the popup says what it would take.
+		int need_mb, free_mb;
+		if (!mididec_soundfont_fits(soundfont, &need_mb, &free_mb)) {
+			fprintf(stderr, "Audio: the SoundFont %s needs %d MB, %d MB free\n", soundfont, need_mb, free_mb);
+			char message[160];
+			snprintf(message, sizeof(message), tr("midi_soundfont_too_big"), need_mb, free_mb);
+			gui_notify_popup(message);
+			pthread_mutex_lock(&audio_mutex);
+			audio_command = AUDIO_CMD_STOP;
+			playback_status = AUDIO_STATUS_STOPPED;
+			pthread_mutex_unlock(&audio_mutex);
+			return;
+		}
+	}
+
 	decoder_t *dec = decoder_open(filepath, format);
 	if (!dec) {
 		// A busy card (a cover decoding, the library scanning) can make the
@@ -3864,6 +3913,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		host_pace(written, out_rate);
 		pthread_mutex_lock(&audio_mutex);
 		report_position((double)bytes_played / bytes_per_sec);
+		note_output_delay(pcm_handle, out_rate);
 		pthread_mutex_unlock(&audio_mutex);
 	}
 
@@ -4464,6 +4514,13 @@ bool audio_stream_is_lossy(void) {
 	bool lossy = stream_lossy;
 	pthread_mutex_unlock(&audio_mutex);
 	return lossy;
+}
+
+double audio_get_output_delay(void) {
+	pthread_mutex_lock(&audio_mutex);
+	double d = output_delay_secs;
+	pthread_mutex_unlock(&audio_mutex);
+	return d;
 }
 
 void audio_get_stream_codec(char *out, size_t size) {

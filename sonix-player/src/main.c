@@ -45,6 +45,8 @@
 #include "src/system/streaming/tidal.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/gearboy/gbdb.h"
+#include "src/system/decode/mididec.h"
+#include "src/system/decode/moddec.h"
 #include "src/system/gearboy/gearboy.h"
 #include "src/system/remote/sonixlink.h"
 #include "src/system/core/panel.h"
@@ -1936,6 +1938,9 @@ int main(int argc, char **argv) {
 	playlist_set_mode((playback_mode_t)config_get_int("player", "playback_mode", 0));
 	// The equalizer's bands and switch, before any playback can start.
 	eq_init();
+	// The OpenMPT settings, before the first module is opened.
+	moddec_settings_load();
+	mididec_settings_load();
 	// Gapless playback, before anything can start: the engine reads this at
 	// the end of every track.
 	audio_set_gapless(config_get_int("audio", "gapless", 0) != 0);
@@ -2191,6 +2196,8 @@ int main(int argc, char **argv) {
 	// simulator they are not, which is what makes the page testable without
 	// the device.
 	gbdb_set_root(gui_cfg.sd_root_path);
+	// The SoundFonts folder for MIDI files: the user's own files too.
+	mididec_set_root(gui_cfg.sd_root_path);
 
 	// Rows pointing into the stream caches are dropped once at boot: a cache
 	// file may be gone, and starring a streamed track goes to the account

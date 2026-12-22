@@ -4,6 +4,8 @@
 #include "src/system/decode/decode.h"
 #include "src/system/decode/mp4.h"
 #include "src/system/decode/apedec.h"
+#include "src/system/decode/mididec.h"
+#include "src/system/decode/moddec.h"
 #include "src/system/library/oggtags.h"
 #include "src/system/image/miniz/miniz_tinfl.h"
 #include "src/system/core/config.h"
@@ -1934,6 +1936,19 @@ static void read_dsd_metadata(const char *filepath, song_metadata_t *out) {
 }
 
 // ---------------------------------------------------------------------------
+// Tracker modules and MIDI
+//
+// Neither has tags in the usual sense. A module carries its title, which is
+// what the composer typed into the tracker, and in some formats the composer's
+// name. A MIDI file names itself in a meta event, a karaoke file in its @T
+// lines, an .rmi in a RIFF INFO list.
+// ---------------------------------------------------------------------------
+
+static void read_module_metadata(const char *filepath, song_metadata_t *out) { moddec_tags(filepath, out->title, sizeof(out->title), out->artist, sizeof(out->artist)); }
+
+static void read_midi_metadata(const char *filepath, song_metadata_t *out) { mididec_tags(filepath, out->title, sizeof(out->title), out->artist, sizeof(out->artist), out->genre, sizeof(out->genre)); }
+
+// ---------------------------------------------------------------------------
 // WAV and AIFF
 //
 // WAV's own tags are the RIFF LIST/INFO chunk, and its text has no declared
@@ -2523,6 +2538,12 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 	case DECODE_FORMAT_APE:
 		read_ape_metadata(filepath, out);
 		break;
+	case DECODE_FORMAT_MODULE:
+		read_module_metadata(filepath, out);
+		break;
+	case DECODE_FORMAT_MIDI:
+		read_midi_metadata(filepath, out);
+		break;
 	default: {
 		// WAV, which audio.c plays itself, and what libsndfile reads.
 		unsigned char magic[4] = {0};
@@ -2549,6 +2570,10 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 }
 
 char *metadata_read_lyrics(const char *filepath) {
+	// A karaoke file's words are events among its notes, not a tag.
+	if (mididec_handles_name(filepath)) {
+		return mididec_lyrics(filepath);
+	}
 	song_metadata_t *scratch = malloc(sizeof(*scratch));
 	if (!scratch) {
 		return NULL;

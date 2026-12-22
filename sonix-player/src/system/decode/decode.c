@@ -14,6 +14,8 @@
 #include "sndfile.h"
 #include "wavpackdec.h"
 #include "apedec.h"
+#include "mididec.h"
+#include "moddec.h"
 
 #include <fcntl.h>
 #include <math.h>
@@ -559,6 +561,8 @@ struct decoder {
 		opusdec_t *opus;
 		wavpackdec_t *wv;
 		apedec_t *ape;
+		moddec_t *mod;
+		mididec_t *midi;
 		adts_state_t *adts;
 	} impl;
 
@@ -701,12 +705,18 @@ static decode_format_t format_by_name(const char *filepath) {
 		return DECODE_FORMAT_APE;
 	if (has_extension(filepath, ".aac"))
 		return DECODE_FORMAT_AAC_ADTS;
+	if (mididec_handles_name(filepath))
+		return DECODE_FORMAT_MIDI;
+	if (moddec_handles_name(filepath))
+		return DECODE_FORMAT_MODULE;
 	// Last, and only if the library is really there: an unplayable extension
 	// should stay unknown rather than become a file that fails to open.
 	if (sndfile_handles(filepath) && sndfile_available())
 		return DECODE_FORMAT_SNDFILE;
 	return DECODE_FORMAT_UNKNOWN;
 }
+
+bool decode_is_synth_name(const char *name) { return mididec_handles_name(name) || moddec_handles_name(name); }
 
 decode_format_t decode_detect_format(const char *filepath) {
 	// A track of a CUE sheet is named by the sheet; what decides the format is
@@ -738,8 +748,10 @@ decode_format_t decode_detect_format(const char *filepath) {
 	decode_format_t named = format_by_name(filepath);
 	// Only the formats a decoder here reads are second-guessed, and only for a
 	// real path: albumart.c passes bare names, with nothing to open.
-	if (named == DECODE_FORMAT_UNKNOWN || named == DECODE_FORMAT_SNDFILE || has_extension(filepath, ".alac") ||
-		!strchr(filepath, '/')) {
+	// Nor are the synthesised formats: a module has no signature of its own
+	// in most of its formats, and the binary header of one can look like an
+	// MPEG frame.
+	if (named == DECODE_FORMAT_UNKNOWN || named == DECODE_FORMAT_SNDFILE || named == DECODE_FORMAT_MODULE || named == DECODE_FORMAT_MIDI || has_extension(filepath, ".alac") || !strchr(filepath, '/')) {
 		return named;
 	}
 	bool by_sync = false;
@@ -2249,6 +2261,28 @@ static decoder_t *decoder_open_file(const char *filepath, decode_format_t format
 		dec->total_pcm_frames = apedec_total_frames(dec->impl.ape);
 		break;
 
+	case DECODE_FORMAT_MODULE:
+		dec->impl.mod = moddec_open(filepath);
+		if (!dec->impl.mod) {
+			free(dec);
+			return NULL;
+		}
+		dec->channels = moddec_channels(dec->impl.mod);
+		dec->sample_rate = moddec_sample_rate(dec->impl.mod);
+		dec->total_pcm_frames = moddec_total_frames(dec->impl.mod);
+		break;
+
+	case DECODE_FORMAT_MIDI:
+		dec->impl.midi = mididec_open(filepath);
+		if (!dec->impl.midi) {
+			free(dec);
+			return NULL;
+		}
+		dec->channels = mididec_channels(dec->impl.midi);
+		dec->sample_rate = mididec_sample_rate(dec->impl.midi);
+		dec->total_pcm_frames = mididec_total_frames(dec->impl.midi);
+		break;
+
 	case DECODE_FORMAT_AAC_MP4: {
 		// The container is opened before deciding which decoder to build: .m4a
 		// and .m4b can hold either AAC or ALAC, and the sample entry is the
@@ -2457,6 +2491,10 @@ const char *decoder_codec_name(const decoder_t *dec) {
 		return "WavPack";
 	case DECODE_FORMAT_APE:
 		return "APE";
+	case DECODE_FORMAT_MODULE:
+		return moddec_codec_name(dec->impl.mod);
+	case DECODE_FORMAT_MIDI:
+		return "MIDI";
 	default:
 		// DSD has a line of its own (DSD64/DoP), and for the libsndfile
 		// formats the right name is the container's, i.e. the extension: say
@@ -2559,6 +2597,12 @@ static uint64_t decoder_read_s16_inner(decoder_t *dec, uint64_t frame_count, sho
 
 	case DECODE_FORMAT_APE:
 		return apedec_read_s16(dec->impl.ape, frame_count, pBuffer);
+
+	case DECODE_FORMAT_MODULE:
+		return moddec_read_s16(dec->impl.mod, frame_count, pBuffer);
+
+	case DECODE_FORMAT_MIDI:
+		return mididec_read_s16(dec->impl.midi, frame_count, pBuffer);
 
 	case DECODE_FORMAT_ALAC_MP4: {
 		// The samples are already left-justified in 32 bits: they are narrowed
@@ -2832,6 +2876,12 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 	case DECODE_FORMAT_APE:
 		return apedec_seek(dec->impl.ape, frame_index) ? 1 : 0;
 
+	case DECODE_FORMAT_MODULE:
+		return moddec_seek(dec->impl.mod, frame_index) ? 1 : 0;
+
+	case DECODE_FORMAT_MIDI:
+		return mididec_seek(dec->impl.midi, frame_index) ? 1 : 0;
+
 	case DECODE_FORMAT_ALAC_MP4: {
 		alac_state_t *s = dec->impl.alac;
 		if (dec->sample_rate <= 0)
@@ -2970,6 +3020,12 @@ void decoder_close(decoder_t *dec) {
 		break;
 	case DECODE_FORMAT_APE:
 		apedec_close(dec->impl.ape);
+		break;
+	case DECODE_FORMAT_MODULE:
+		moddec_close(dec->impl.mod);
+		break;
+	case DECODE_FORMAT_MIDI:
+		mididec_close(dec->impl.midi);
 		break;
 	case DECODE_FORMAT_DSD:
 		dsd_close(dec->impl.dsd);
