@@ -120,7 +120,7 @@
 #define CF_BACK_ROWS 64
 #define CF_BACK_RADIUS 16
 
-// The scroll position is kept in 16.16 of a place, so a drag moves the column
+// The scroll position is kept in units of 1/65536 of a place, so a drag moves the column
 // by fractions of a record and every record's angle moves with it.
 #define CF_ONE 65536
 
@@ -201,8 +201,10 @@ static bool flipping;
 
 static library_index_t *albums;
 static int album_count;
-static int32_t scroll;
-static int32_t scroll_max;
+// Absolute positions can exceed 32767 albums. Only local deltas go to LVGL.
+static int64_t scroll;
+static int64_t scroll_max;
+static int64_t anim_origin;
 static int centre;
 static int mid_x;
 static int mid_y;
@@ -233,6 +235,30 @@ typedef struct {
 static cf_row_t window_rows[CF_WINDOW];
 static int window_first = -1;
 static int window_count;
+
+// Keep the normal slot geometry and face rotation. Only the album numbers
+// change on this short strip, with room for the slots beyond either end.
+#define CF_RUN 6
+#define CF_PAD 4
+#define CF_SHUFFLE_MS 857
+#define CF_PEAK_MS ((CF_SHUFFLE_MS * 45 + 50) / 100)
+static struct {
+	bool active;
+	int target;
+	struct {
+		int index;
+		bool loaded;
+		cf_row_t row;
+	} places[CF_RUN + 2 * CF_PAD + 1];
+	bool preloading;
+} shuffle;
+
+static int scroll_index(int64_t place) {
+	if (shuffle.active) {
+		return shuffle.places[place].index;
+	}
+	return place >= 0 && place < album_count ? (int)place : -1;
+}
 
 static void relayout(void);
 static void sheet_park(void);
@@ -582,7 +608,7 @@ static void window_cover(int index) {
 	}
 
 	int first = index - CF_WINDOW / 2;
-	if (first + CF_WINDOW > album_count) {
+	if (first > album_count - CF_WINDOW) {
 		first = album_count - CF_WINDOW;
 	}
 	if (first < 0) {
@@ -609,6 +635,24 @@ static const cf_row_t *album_at(int index) {
 // ---------------------------------------------------------------------------
 // the places
 // ---------------------------------------------------------------------------
+
+// Both ends can be on screen at once. Cache each virtual row so the
+// single database window doesn't shuttle between them on every frame.
+static const cf_row_t *scroll_album(int64_t place) {
+	int index = scroll_index(place);
+	if (!shuffle.active || index < 0) {
+		return album_at(index);
+	}
+	if (!shuffle.places[place].loaded) {
+		const cf_row_t *row = album_at(index);
+		if (!row) {
+			return NULL;
+		}
+		shuffle.places[place].row = *row;
+		shuffle.places[place].loaded = true;
+	}
+	return &shuffle.places[place].row;
+}
 
 static int slot_id(int i) { return COVERLOADER_COVERFLOW_BASE + i; }
 
@@ -669,13 +713,40 @@ static void slot_turn(int i, int height) {
 	lv_image_set_src(slot->image, &slot->warp_dsc);
 }
 
+// Fade only places beyond the real list at either end of the run.
+// Opacity belongs to the image, so recompute it when faces rotate.
+static void shuffle_opacity(int i, int64_t place) {
+	lv_opa_t opa = LV_OPA_COVER;
+	if (shuffle.active) {
+		int anchor = shuffle.target;
+		int64_t distance = llabs(scroll - (int64_t)anchor * CF_ONE);
+		if (distance >= CF_ONE) {
+			anchor = (anim_origin + CF_ONE / 2) >> 16;
+			distance = llabs(scroll - anim_origin);
+		}
+		int64_t index = scroll_index(anchor) + (place - anchor);
+		if (distance < CF_ONE && (index < 0 || index >= album_count)) {
+			opa = (lv_opa_t)(distance * LV_OPA_COVER / CF_ONE);
+		}
+	}
+	lv_obj_t *image = slots[i].image;
+	if (lv_obj_get_style_image_opa(image, LV_PART_MAIN) != opa) {
+		lv_obj_set_style_image_opa(image, opa, 0);
+	}
+}
+
 static void slot_bind(int i) {
 	cf_slot_t *slot = &slots[i];
 	int base = scroll >> 16;
-	int index = base + i - CF_BEFORE;
-	int32_t d = ((int32_t)(i - CF_BEFORE) << 16) - (scroll - (base << 16));
+	int offset = i - CF_BEFORE;
+	int64_t place = (int64_t)base + offset;
+	int index = scroll_index(place);
+	int32_t d = offset * CF_ONE - (int32_t)(scroll % CF_ONE);
 
-	const cf_row_t *album = album_at(index);
+	if (shuffle.active) {
+		shuffle_opacity(i, place);
+	}
+	const cf_row_t *album = scroll_album(place);
 	if (!album) {
 		if (slot->index != -1) {
 			if (slot->requested) {
@@ -705,6 +776,19 @@ static void slot_bind(int i) {
 		face_reset(slot);
 	}
 
+	// Borrow the middle loader address for the whole run. Its request
+	// survives faces_rotate because it belongs to no physical slot yet.
+	if (shuffle.preloading && place == shuffle.target && !slot->settled) {
+		cover_image_t image;
+		bool finished;
+		if (coverloader_take(slot_id(CF_BEFORE), &image, &finished)) {
+			face_paint(slot, &image);
+			cover_free(&image);
+		}
+		slot->settled = finished;
+		shuffle.preloading = !finished;
+	}
+
 	// The record arriving at the middle is the one being looked at, and if its
 	// sleeve is already on the card there is no reason for it to queue behind a
 	// worker for it: cover_thumb_cached() never decodes, so a hit is one small
@@ -730,7 +814,7 @@ static void slot_bind(int i) {
 	// Everything else is asked for straight away, moving or not. Holding the
 	// requests back while the column moved is what emptied the crate during a
 	// scroll.
-	if (!slot->requested && !slot->settled) {
+	if (!slot->requested && !slot->settled && !(shuffle.preloading && (i == CF_BEFORE || place == shuffle.target))) {
 		if (album->has_path) {
 			coverloader_request(slot_id(i), album->path, CF_MID_W);
 			slot->requested = true;
@@ -1005,7 +1089,7 @@ static void relayout(void) {
 }
 
 static void refresh_title(void) {
-	const cf_row_t *album = album_at(centre);
+	const cf_row_t *album = scroll_album((scroll + CF_ONE / 2) >> 16);
 	// The row's name is the album's value (name and key, see library.h).
 	char shown[256];
 	library_album_title(album ? album->name : "", shown, sizeof(shown));
@@ -1020,18 +1104,18 @@ static void refresh_title(void) {
 // Moves the column to an absolute position and redraws it. The name under the
 // crate follows the record nearest the middle, so it changes halfway between
 // two rather than only when everything has come to rest.
-static void scroll_set(int32_t value) {
+static void scroll_set(int64_t value) {
 	if (value < 0) {
 		value = 0;
 	}
-	if (value > scroll_max) {
+	if (!shuffle.active && value > scroll_max) {
 		value = scroll_max;
 	}
 	if (value == scroll) {
 		return;
 	}
 	scroll = value;
-	int nearest = (int)((scroll + CF_ONE / 2) >> 16);
+	int nearest = scroll_index((scroll + CF_ONE / 2) >> 16);
 	relayout();
 	if (nearest != centre) {
 		centre = nearest;
@@ -1041,7 +1125,35 @@ static void scroll_set(int32_t value) {
 
 static void scroll_anim_cb(void *var, int32_t v) {
 	(void)var;
-	scroll_set(v);
+	scroll_set(anim_origin + v);
+}
+
+// Rebase without rotating the faces again. On interruption keep the
+// fractional displacement under the finger wherever the real list allows.
+static void shuffle_end(void) {
+	if (!shuffle.active) {
+		return;
+	}
+	int64_t fraction = scroll - ((scroll + CF_ONE / 2) / CF_ONE) * CF_ONE;
+	scroll = (int64_t)centre * CF_ONE + fraction;
+	if (scroll < 0 || scroll > scroll_max) {
+		scroll = (int64_t)centre * CF_ONE;
+	}
+	layout_base = scroll >> 16;
+	bool landed = scroll_index(shuffle.target) == centre;
+	shuffle.active = false;
+	for (int i = 0; i < CF_SLOTS; i++) {
+		shuffle_opacity(i, 0);
+	}
+	if (shuffle.preloading) {
+		cf_slot_t *mid = &slots[CF_BEFORE];
+		if (landed && mid->index == centre && !mid->settled && scroll % CF_ONE == 0) {
+			mid->requested = true;
+		} else {
+			coverloader_release(slot_id(CF_BEFORE));
+		}
+		shuffle.preloading = false;
+	}
 }
 
 // The column has come to rest.
@@ -1052,6 +1164,7 @@ static void scroll_idle(void) {
 
 static void scroll_anim_done_cb(lv_anim_t *a) {
 	(void)a;
+	shuffle_end();
 	scroll_idle();
 }
 
@@ -1467,7 +1580,7 @@ static bool sheet_prepare(void) {
 
 	albums = library_index_open(LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL, LIBRARY_ORDER_DEFAULT, false);
 	album_count = albums ? library_index_count(albums) : 0;
-	scroll_max = album_count > 0 ? (int32_t)(album_count - 1) << 16 : 0;
+	scroll_max = album_count > 0 ? (int64_t)(album_count - 1) * CF_ONE : 0;
 	window_first = -1;
 	window_count = 0;
 	scroll = 0;
@@ -1478,7 +1591,7 @@ static bool sheet_prepare(void) {
 	}
 	int at = remembered[0] ? library_index_find_name(albums, remembered) : -1;
 	if (at > 0 && at < album_count) {
-		scroll = (int32_t)at << 16;
+		scroll = (int64_t)at * CF_ONE;
 		centre = at;
 	}
 	layout_base = INT32_MIN;
@@ -1500,6 +1613,7 @@ static bool sheet_prepare(void) {
 static void sheet_park(void) {
 	lv_anim_delete(sheet, NULL);
 	lv_anim_delete(NULL, scroll_anim_cb);
+	shuffle_end();
 	sheet_open = false;
 	lv_obj_set_y(sheet, sheet_h);
 	lv_obj_set_hidden(sheet, true);
@@ -1614,9 +1728,112 @@ void coverflow_open(void) {
 // the gesture on the column
 // ---------------------------------------------------------------------------
 
+// Two parabolas with equal velocity at the join. The final 114 ms
+// ease through the last ~0.19 place, with zero velocity at rest.
+static int32_t shuffle_path(const lv_anim_t *a) {
+	int t = a->act_time;
+	int left = CF_SHUFFLE_MS - t;
+	int64_t distance = a->end_value;
+	if (t <= CF_PEAK_MS) {
+		return distance * t * t / (CF_SHUFFLE_MS * CF_PEAK_MS);
+	}
+	return distance - distance * left * left / (CF_SHUFFLE_MS * (CF_SHUFFLE_MS - CF_PEAK_MS));
+}
+
+static void scroll_animate(int64_t target, uint32_t ms) {
+	anim_origin = scroll;
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, &scroll);
+	lv_anim_set_exec_cb(&a, scroll_anim_cb);
+	lv_anim_set_values(&a, 0, (int32_t)(target - anim_origin));
+	lv_anim_set_duration(&a, ms);
+	lv_anim_set_path_cb(&a, shuffle.active ? shuffle_path : lv_anim_path_ease_out);
+	lv_anim_set_completed_cb(&a, scroll_anim_done_cb);
+	lv_anim_start(&a);
+}
+
+static void shuffle_album(int direction) {
+	if (album_count < 2) {
+		return;
+	}
+	// Reject the incomplete bucket, then skip the current album.
+	uint32_t n = (uint32_t)album_count - 1;
+	uint32_t range = (uint32_t)INT32_MAX + 1;
+	uint32_t draw;
+	do {
+		draw = lv_rand(0, INT32_MAX);
+	} while (draw >= range - range % n);
+	int pick = (int)(draw % n);
+	if (pick >= centre) {
+		pick++;
+	}
+
+	// Join the two neighbourhoods at speed. Wrap only inside the run,
+	// leaving the real boundaries intact behind the start and past the end.
+	// Two albums must alternate an odd number of times.
+	int steps = album_count == 2 ? CF_RUN - 1 : CF_RUN;
+	int start = direction > 0 ? CF_PAD : CF_PAD + steps;
+	for (int j = -CF_PAD; j <= steps + CF_PAD; j++) {
+		int64_t index = j < 3 ? (int64_t)centre + direction * j : (int64_t)pick + direction * (j - steps);
+		if (j > 0 && j < steps) {
+			index = (index + 2LL * album_count) % album_count;
+		}
+		int place = start + direction * j;
+		shuffle.places[place].index = scroll_index(index);
+		shuffle.places[place].loaded = false;
+	}
+	int join = start + direction * 3;
+	int *bridge = &shuffle.places[join].index;
+	if (*bridge == shuffle.places[join - direction].index) {
+		do {
+			*bridge = ((int64_t)*bridge + 1) % album_count;
+		} while (*bridge == shuffle.places[join - direction].index || *bridge == shuffle.places[join + direction].index);
+	}
+
+	shuffle.active = true;
+	shuffle.target = start + direction * steps;
+	const cf_row_t *row = scroll_album(shuffle.target);
+	if (row && row->has_path) {
+		coverloader_request(slot_id(CF_BEFORE), row->path, CF_MID_W);
+		slots[CF_BEFORE].requested = false;
+		shuffle.preloading = true;
+	}
+	scroll += (int64_t)(start - centre) * CF_ONE;
+	layout_base = scroll >> 16;
+	lv_timer_resume(poll_timer);
+	scroll_animate(shuffle.target * CF_ONE, CF_SHUFFLE_MS);
+}
+
+static int record_at(lv_point_t p) {
+	lv_area_t area;
+	lv_obj_get_coords(viewport, &area);
+	if (p.x < area.x1 || p.x > area.x2 || p.y < area.y1 || p.y > area.y2) {
+		return -1;
+	}
+	// Front to back, reversing the stacking order in coverflow_init().
+	for (int away = 0; away < CF_SLOTS; away++) {
+		for (int i = CF_SLOTS - 1; i >= 0; i--) {
+			const cf_slot_t *slot = &slots[i];
+			if (abs(i - CF_BEFORE) != away || slot->index < 0 || slot->index >= album_count || !slot->warp || slot->warp_h <= 0) {
+				continue;
+			}
+			lv_obj_get_coords(slot->image, &area);
+			int x = p.x - area.x1;
+			int y = p.y - area.y1;
+			// RGB565A8 stores the silhouette after the colour plane.
+			if (x >= 0 && x < CF_MID_W && y >= 0 && y < slot->warp_h && slot->warp[(2 * slot->warp_h + y) * CF_MID_W + x]) {
+				return slot->index;
+			}
+		}
+	}
+	return -1;
+}
+
 static void column_drag_cb(lv_event_t *e) {
 	static lv_point_t start;
-	static int32_t start_scroll;
+	static int64_t start_scroll;
+	static bool tap;
 	static int32_t last_y;
 	static uint32_t last_tick;
 	static int32_t velocity; // 16.16 pixels per millisecond
@@ -1632,27 +1849,34 @@ static void column_drag_cb(lv_event_t *e) {
 	if (code == LV_EVENT_PRESSED) {
 		lv_indev_get_point(indev, &start);
 		lv_anim_delete(NULL, scroll_anim_cb); // a finger on the column stops a throw
+		if (shuffle.active) {
+			shuffle_end();
+			scroll_idle();
+		}
 		start_scroll = scroll;
 		last_y = start.y;
 		last_tick = lv_tick_get();
 		velocity = 0;
-		tracking = album_count > 0 && !flipped && !flipping;
+		tracking = sheet_ready && album_count > 0 && !flipped && !flipping;
+		tap = true;
 		engaged = false;
 		return;
 	}
-	if (!tracking) {
+	if (!tracking || !sheet_ready) {
 		return;
 	}
 
 	lv_point_t p;
 	lv_indev_get_point(indev, &p);
 	int dy = p.y - start.y;
+	int adx = abs(p.x - start.x);
+	int ady = abs(dy);
+	if (adx >= CF_DRAG_COMMIT_PX || ady >= CF_DRAG_COMMIT_PX) {
+		tap = false;
+	}
 
 	if (code == LV_EVENT_PRESSING) {
 		if (!engaged) {
-			int adx = p.x - start.x;
-			adx = adx < 0 ? -adx : adx;
-			int ady = dy < 0 ? -dy : dy;
 			if (ady < CF_DRAG_COMMIT_PX || ady <= adx) {
 				return;
 			}
@@ -1660,7 +1884,7 @@ static void column_drag_cb(lv_event_t *e) {
 			// The travel that armed the drag is not thrown away, but it must not
 			// jump the column either: the position it started from is moved up to
 			// meet the finger.
-			start_scroll = scroll + (int32_t)(((int64_t)dy << 16) / CF_STEP_PX);
+			start_scroll = scroll + (int64_t)dy * CF_ONE / CF_STEP_PX;
 		}
 
 		uint32_t now = lv_tick_get();
@@ -1668,24 +1892,33 @@ static void column_drag_cb(lv_event_t *e) {
 		if (elapsed > 0) {
 			// Smoothed over the last few reads: one stray sample at the lift
 			// would otherwise decide the whole throw.
-			int32_t sample = (int32_t)((((int64_t)(p.y - last_y)) << 16) / (int32_t)elapsed);
+			int32_t sample = (int32_t)(((int64_t)(p.y - last_y) * CF_ONE) / (int32_t)elapsed);
 			velocity += (sample - velocity) / 2;
 			last_y = p.y;
 			last_tick = now;
 		}
 
-		scroll_set(start_scroll - (int32_t)(((int64_t)dy << 16) / CF_STEP_PX));
+		scroll_set(start_scroll - (int64_t)dy * CF_ONE / CF_STEP_PX);
 		return;
 	}
 
 	if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
 		tracking = false;
 		if (!engaged) {
-			// It never moved: a tap. On the middle record that turns it round.
-			if (code == LV_EVENT_RELEASED && !player_sheet_drag_active() && !switcher_back_drag_active()) {
-				lv_area_t middle;
-				lv_obj_get_coords(slots[CF_BEFORE].image, &middle);
-				if (p.x >= middle.x1 && p.x <= middle.x2 && p.y >= middle.y1 && p.y <= middle.y2) {
+			bool released = tap && code == LV_EVENT_RELEASED && !player_sheet_drag_active() && !switcher_back_drag_active();
+			int hit = released ? record_at(p) : -1;
+			if (hit >= 0 && hit != record_at(start)) {
+				hit = -1;
+			}
+			if (hit >= 0 && hit != centre) {
+				shuffle_album(hit < centre ? -1 : 1);
+			} else {
+				// A press may have interrupted a throw or a shuffle mid-frame.
+				if (scroll != (int64_t)centre * CF_ONE) {
+					scroll_set((int64_t)centre * CF_ONE);
+					scroll_idle();
+				}
+				if (hit >= 0 && hit == centre) {
 					flip_open();
 				}
 			}
@@ -1696,7 +1929,7 @@ static void column_drag_cb(lv_event_t *e) {
 		if (lv_tick_elaps(last_tick) > 80) {
 			velocity = 0; // the finger stopped before it lifted
 		}
-		int32_t coast = (int32_t)(((int64_t)velocity * CF_FLING_MS) / CF_STEP_PX);
+		int64_t coast = (int64_t)velocity * CF_FLING_MS / CF_STEP_PX;
 		int32_t limit = CF_FLING_MAX_PLACES * CF_ONE;
 		if (coast > limit) {
 			coast = limit;
@@ -1704,8 +1937,8 @@ static void column_drag_cb(lv_event_t *e) {
 		if (coast < -limit) {
 			coast = -limit;
 		}
-		int32_t target = scroll - coast;
-		int32_t rounded = ((target + CF_ONE / 2) >> 16) << 16;
+		int64_t target = scroll - coast;
+		int64_t rounded = (target + CF_ONE / 2) / CF_ONE * CF_ONE;
 		if (rounded < 0) {
 			rounded = 0;
 		}
@@ -1723,15 +1956,7 @@ static void column_drag_cb(lv_event_t *e) {
 			ms = 700;
 		}
 
-		lv_anim_t a;
-		lv_anim_init(&a);
-		lv_anim_set_var(&a, &scroll);
-		lv_anim_set_exec_cb(&a, scroll_anim_cb);
-		lv_anim_set_values(&a, scroll, rounded);
-		lv_anim_set_duration(&a, ms);
-		lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-		lv_anim_set_completed_cb(&a, scroll_anim_done_cb);
-		lv_anim_start(&a);
+		scroll_animate(rounded, ms);
 	}
 }
 
