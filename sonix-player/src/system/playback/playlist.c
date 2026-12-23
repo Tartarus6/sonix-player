@@ -164,10 +164,19 @@ static bool chain_valid;
 
 // The album this queue is, when it is one. See playlist.h.
 static char queue_album[256];
+static library_index_spec_t queue_album_list;
 
 // What is on the card, so the write happens when the label moves and not on
 // every queue that is built.
 static char persisted_album[256];
+static library_index_spec_t persisted_album_list;
+
+static bool same_album_list(const library_index_spec_t *a, const library_index_spec_t *b) {
+	if (!a->valid || !b->valid) {
+		return a->valid == b->valid;
+	}
+	return a->filter == b->filter && a->order == b->order && a->desc == b->desc && strcmp(a->value, b->value) == 0;
+}
 
 // The label goes down with the queue rather than at the next track change. The
 // two do not happen together: the queue is written the moment it is built, and
@@ -175,22 +184,39 @@ static char persisted_album[256];
 // middle of the first track came back without it, which is exactly the case
 // "play albums back to back" is for.
 static void persist_album(void) {
-	if (strcmp(persisted_album, queue_album) == 0) {
+	if (strcmp(persisted_album, queue_album) == 0 && same_album_list(&persisted_album_list, &queue_album_list)) {
 		return;
 	}
 	snprintf(persisted_album, sizeof(persisted_album), "%s", queue_album);
-	library_queue_save_album(queue_album);
+	persisted_album_list = queue_album_list;
+	library_queue_save_album(queue_album, &queue_album_list);
 }
 
-void playlist_set_album(const char *album) {
+void playlist_set_album(const char *album) { playlist_set_album_from(album, NULL); }
+
+void playlist_set_album_from(const char *album, const library_index_spec_t *list) {
 	snprintf(queue_album, sizeof(queue_album), "%s", album ? album : "");
+	if (list && list->valid && queue_album[0]) {
+		queue_album_list = *list;
+	} else {
+		queue_album_list.valid = false;
+	}
 	persist_album();
+}
+
+bool playlist_album_list(library_index_spec_t *out) {
+	if (!queue_album_list.valid) {
+		return false;
+	}
+	*out = queue_album_list;
+	return true;
 }
 
 // After a restore: the label came off the card, so putting it back is not a
 // change to write down again.
 void playlist_note_album_restored(void) {
 	snprintf(persisted_album, sizeof(persisted_album), "%s", queue_album);
+	persisted_album_list = queue_album_list;
 }
 
 const char *playlist_album(void) { return queue_album; }
@@ -322,6 +348,7 @@ void playlist_clear(void) {
 	ordered_queue = false;
 	chain_valid = false;
 	queue_album[0] = '\0'; // a new queue is not an album until somebody says so
+	queue_album_list.valid = false;
 	persist_album();
 	revision++;
 }
@@ -890,6 +917,7 @@ static bool rebuild_as_paths(uint8_t *gone) {
 	bool was_ordered = ordered_queue;
 	char album[sizeof(queue_album)];
 	snprintf(album, sizeof(album), "%s", queue_album);
+	library_index_spec_t album_list = queue_album_list;
 
 	playlist_clear();
 	size_t kept = 0;
@@ -921,7 +949,7 @@ static bool rebuild_as_paths(uint8_t *gone) {
 		}
 	}
 	revision++;
-	playlist_set_album(album);
+	playlist_set_album_from(album, &album_list);
 
 	for (size_t i = 0; i < total; i++) {
 		free(stored[i]);

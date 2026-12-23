@@ -133,6 +133,11 @@ static const char *const SCHEMA[] = {
 	// the others.
 	"CREATE TABLE IF NOT EXISTS PLAYBACK_QUEUE_ALBUM(id INT PRIMARY KEY, album TEXT)",
 
+	// And the album list that record was opened from, when it was an artist's:
+	// the record after it is the next one of that list. No row for a record that
+	// came from anywhere else.
+	"CREATE TABLE IF NOT EXISTS PLAYBACK_QUEUE_ALBUM_LIST(id INT PRIMARY KEY, filter INT, ord INT, desc INT, value TEXT)",
+
 	// Local: how many tracks each playlist holds, so the playlists page does not
 	// have to walk every entry against the card to draw a subtitle. Keyed by
 	// the file's own path, with the modification time and size it had when the
@@ -1467,7 +1472,7 @@ static bool playlist_table(const char *name, char *out, size_t out_size);
 static const char *const KEPT_TABLES[] = {
 	"FAVOURITES",			"PLAYBACK_STATE",		"PLAYBACK_QUEUE", "PLAYBACK_QUEUE_STATE",
 	"PLAYBACK_QUEUE_QUERY", "PLAYBACK_QUEUE_ALBUM", "PLAYLIST_MIGRATION",   "PLAY_COUNTS",
-	"PLAY_HISTORY",
+	"PLAY_HISTORY",			"PLAYBACK_QUEUE_ALBUM_LIST",
 };
 
 // Copies one table from the attached damaged file. A table the damage reaches
@@ -7817,9 +7822,11 @@ void library_queue_save(const char *const *paths, int count, int current_index, 
 // Written beside whichever form holds the queue, and cleared when the queue
 // stops being a record. Its own statement rather than a column in either table:
 // the two saves delete each other's rows, and this outlives both.
-void library_queue_save_album(const char *album) {
+void library_queue_save_album(const char *album, const library_index_spec_t *list) {
 	pthread_mutex_lock(&db_lock);
 	if (db) {
+		exec("SAVEPOINT queue_album");
+		exec("DELETE FROM PLAYBACK_QUEUE_ALBUM_LIST");
 		if (album && album[0]) {
 			sqlite3_stmt *stmt = NULL;
 			if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO PLAYBACK_QUEUE_ALBUM(id,album) VALUES(0,?)", -1, &stmt,
@@ -7831,11 +7838,24 @@ void library_queue_save_album(const char *album) {
 		} else {
 			sqlite3_exec(db, "DELETE FROM PLAYBACK_QUEUE_ALBUM", NULL, NULL, NULL);
 		}
+		sqlite3_stmt *stmt = NULL;
+		if (album && album[0] && list && list->valid && sqlite3_prepare_v2(db, "INSERT INTO PLAYBACK_QUEUE_ALBUM_LIST(id,filter,ord,desc,value) VALUES(0,?,?,?,?)", -1, &stmt, NULL) == SQLITE_OK) {
+			sqlite3_bind_int(stmt, 1, (int)list->filter);
+			sqlite3_bind_int(stmt, 2, (int)list->order);
+			sqlite3_bind_int(stmt, 3, list->desc ? 1 : 0);
+			sqlite3_bind_text(stmt, 4, list->value, -1, SQLITE_TRANSIENT);
+			sqlite3_step(stmt);
+			sqlite3_finalize(stmt);
+		}
+		exec("RELEASE queue_album");
 	}
 	pthread_mutex_unlock(&db_lock);
 }
 
-bool library_queue_load_album(char *out, int size) {
+bool library_queue_load_album(char *out, int size, library_index_spec_t *list) {
+	if (list) {
+		memset(list, 0, sizeof(*list));
+	}
 	if (!out || size <= 0) {
 		return false;
 	}
@@ -7850,6 +7870,19 @@ bool library_queue_load_album(char *out, int size) {
 			if (text) {
 				snprintf(out, (size_t)size, "%s", (const char *)text);
 			}
+		}
+		sqlite3_finalize(stmt);
+	}
+	stmt = NULL;
+	if (db && list && out[0] && sqlite3_prepare_v2(db, "SELECT filter, ord, desc, value FROM PLAYBACK_QUEUE_ALBUM_LIST WHERE id=0", -1, &stmt, NULL) == SQLITE_OK) {
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			list->kind = LIBRARY_LIST_ALBUMS;
+			list->filter = (library_filter_t)sqlite3_column_int(stmt, 0);
+			list->order = (library_order_t)sqlite3_column_int(stmt, 1);
+			list->desc = sqlite3_column_int(stmt, 2) != 0;
+			const char *value = (const char *)sqlite3_column_text(stmt, 3);
+			snprintf(list->value, sizeof(list->value), "%s", value ? value : "");
+			list->valid = list->value[0] != '\0';
 		}
 		sqlite3_finalize(stmt);
 	}

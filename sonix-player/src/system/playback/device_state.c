@@ -665,8 +665,9 @@ void device_state_restore_file(const char *filepath, double position) {
 // by hand.
 static void restore_queue_album(void) {
 	char album[256];
-	if (library_queue_load_album(album, (int)sizeof(album))) {
-		playlist_set_album(album);
+	library_index_spec_t list;
+	if (library_queue_load_album(album, (int)sizeof(album), &list)) {
+		playlist_set_album_from(album, &list);
 		char shown[sizeof(album)];
 		library_album_title(album, shown, sizeof(shown));
 		fprintf(stderr, "queue: the restored queue is the record \"%s\"\n", shown);
@@ -917,6 +918,10 @@ bool device_state_play_queue_index(int index) {
 // the order the albums page lists them in, so what follows is where the finger
 // would have gone anyway.
 //
+// A record opened from an artist's album list is followed by the next record of
+// that list, in the order the list was in, coming round to its first after its
+// last (see play_album_beside_in_list).
+//
 // It only fires on a queue that is an album (see playlist_album): a folder
 // queue or a hand-made list running out is not a record ending.
 // ---------------------------------------------------------------------------
@@ -1009,9 +1014,9 @@ static bool album_track_cb(const char *name, const char *path, const char *artis
 }
 
 // Starts the record `wanted` (an album value), its tracks in their order: on the
-// first track going forward, on the last going back. False when the record has
-// no tracks.
-static bool start_album(const char *wanted, bool forward) {
+// first track going forward, on the last going back. `list` is the artist's album
+// list it goes on in, NULL for none. False when the record has no tracks.
+static bool start_album(const char *wanted, bool forward, const library_index_spec_t *list) {
 	album_tracks_t tracks = {NULL, 0, 0};
 	library_for_each_ordered(LIBRARY_LIST_TRACKS, LIBRARY_FILTER_ALBUM, wanted, LIBRARY_ORDER_DEFAULT,
 							 album_track_cb, &tracks);
@@ -1020,7 +1025,7 @@ static bool start_album(const char *wanted, bool forward) {
 	if (tracks.count > 0) {
 		device_state_play_list((const char *const *)tracks.paths, tracks.count,
 							   forward ? 0 : tracks.count - 1);
-		playlist_set_album(wanted); // so the record beyond that one can follow too
+		playlist_set_album_from(wanted, list); // so the record beyond that one can follow too
 		char shown[256];
 		library_album_title(wanted, shown, sizeof(shown));
 		fprintf(stderr, "album: %s \"%s\" (%d tracks)\n", forward ? "on to" : "back to", shown, tracks.count);
@@ -1144,7 +1149,7 @@ bool device_state_play_random_album(library_filter_t filter, const char *value) 
 	snprintf(random_albums.value, sizeof(random_albums.value), "%s", value ? value : "");
 
 	char album[256];
-	if (!random_albums_pick(playlist_album(), album, sizeof(album)) || !start_album(album, true)) {
+	if (!random_albums_pick(playlist_album(), album, sizeof(album)) || !start_album(album, true, NULL)) {
 		return false;
 	}
 	random_albums_push(album);
@@ -1164,11 +1169,11 @@ static bool random_albums_beside(const char *current, bool forward) {
 
 	if (!forward && random_albums.depth >= 2) {
 		random_albums.depth--;
-		return start_album(random_albums.history[random_albums.depth - 1], false);
+		return start_album(random_albums.history[random_albums.depth - 1], false, NULL);
 	}
 
 	char album[256];
-	if (!random_albums_pick(current, album, sizeof(album)) || !start_album(album, forward)) {
+	if (!random_albums_pick(current, album, sizeof(album)) || !start_album(album, forward, NULL)) {
 		return false;
 	}
 	if (!forward) {
@@ -1205,7 +1210,27 @@ static bool play_album_beside(const char *album, bool forward) {
 	if (!wanted || !wanted[0]) {
 		return false;
 	}
-	return start_album(wanted, forward);
+	return start_album(wanted, forward, NULL);
+}
+
+// The same within one artist's album list: the record either side of `album` in
+// the list's own order, coming round at both ends. `*in_list` says whether the
+// record is still in the list; when it is, the list decides, also when it holds
+// nothing else to play.
+static bool play_album_beside_in_list(const char *album, const library_index_spec_t *list, bool forward, bool *in_list) {
+	*in_list = false;
+	library_index_t *ix = library_index_open(LIBRARY_LIST_ALBUMS, list->filter, list->value, list->order, list->desc);
+	int count = library_index_count(ix);
+	int at = library_index_find_name(ix, album);
+	char wanted[256] = "";
+	if (at >= 0) {
+		*in_list = true;
+		if (count > 1) {
+			library_index_window(ix, (at + (forward ? 1 : count - 1)) % count, 1, album_value_cb, wanted);
+		}
+	}
+	library_index_close(ix);
+	return wanted[0] && start_album(wanted, forward, list);
 }
 
 // Starts the folder either side of the one the queue was built from, opening on
@@ -1267,7 +1292,16 @@ static bool chain_beside(bool forward) {
 	if (album && album[0] && device_state_album_chaining()) {
 		char held[256];
 		snprintf(held, sizeof(held), "%s", album); // the queue is about to be replaced
-		if (random_albums_beside(held, forward) || play_album_beside(held, forward)) {
+		library_index_spec_t list;
+		bool listed = playlist_album_list(&list);
+		if (random_albums_beside(held, forward)) {
+			return true;
+		}
+		bool in_list = false;
+		if (listed && play_album_beside_in_list(held, &list, forward, &in_list)) {
+			return true;
+		}
+		if (!in_list && play_album_beside(held, forward)) {
 			return true;
 		}
 	}

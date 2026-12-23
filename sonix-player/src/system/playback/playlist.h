@@ -143,6 +143,14 @@ bool playlist_is_junk_name(const char *name);
 void playlist_set_album(const char *album);
 const char *playlist_album(void);
 
+// The same for a record opened from an artist's album list: `list` describes
+// that list, and the record that follows is the next one in it rather than the
+// next one in the whole library. Written down with the label. NULL, or a list
+// that is not valid, is playlist_set_album().
+void playlist_set_album_from(const char *album, const library_index_spec_t *list);
+// False when the queue is not a record opened from such a list.
+bool playlist_album_list(library_index_spec_t *out);
+
 // Called by the boot restore once the label has been put back, so that putting
 // it back is not itself written down again.
 void playlist_note_album_restored(void);

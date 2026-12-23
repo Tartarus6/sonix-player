@@ -47,7 +47,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 ## Playback
 
 - **Playback modes** - normal, repeat all, repeat one, shuffle, and a continuous shuffle that deals a new order every round.
-- **Play albums back to back** - when an album ends, the next one starts.
+- **Play albums back to back** - when an album ends, the next one starts. From an artist's page it is that artist's next album, in the order of that page.
 - **Play by folder** - when a folder ends, playback goes on with the next folder.
 - **Add to queue** - as the next track or at the end.
 - **Queue** - reorder it, select tracks in it, and see the **history** of what you played today, yesterday and before.

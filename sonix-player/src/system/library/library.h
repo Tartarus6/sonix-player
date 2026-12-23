@@ -759,8 +759,12 @@ void library_queue_save_index(int current_index);
 
 // Which record the queue is, kept beside it so that "play albums back to back"
 // still knows after a reboot. Empty, or absent, when the queue is not a record.
-void library_queue_save_album(const char *album);
-bool library_queue_load_album(char *out, int size);
+//
+// `list` is the album list the record was opened from, when what follows it is
+// the next record of that list (see playlist_set_album_from); NULL, or one that
+// is not valid, for a record that came from anywhere else.
+void library_queue_save_album(const char *album, const library_index_spec_t *list);
+bool library_queue_load_album(char *out, int size, library_index_spec_t *list);
 
 // The same job for a queue that is a library list: the query it was built from
 // and where playback had got to, instead of every row of its answer. Replaces
