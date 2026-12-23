@@ -26,7 +26,7 @@
 #define EBOOK_MAX_ENTRIES 512
 
 #define CONFIG_SECTION_LEN 32
-#define CONFIG_KEY_LEN 32
+#define CONFIG_KEY_LEN 64
 #define CONFIG_VALUE_LEN 128
 
 typedef struct {

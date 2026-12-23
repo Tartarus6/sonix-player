@@ -8,5 +8,6 @@
 extern lv_obj_t *main_menu_screen;
 
 void main_menu_init(gui_config_t *cfg);
+void main_menu_refresh(gui_config_t *cfg);
 
 #endif
