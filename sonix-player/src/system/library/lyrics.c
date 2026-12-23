@@ -232,6 +232,19 @@ static void strip_word_stamps(char *text) {
 	*w = '\0';
 }
 
+// The voice label of enhanced LRC ("v1:", "v2:"), which says who sings a timed
+// line and is not sung itself. Returns what follows it.
+static char *skip_voice(char *line) {
+	if (line[0] != 'v' || !isdigit((unsigned char)line[1])) {
+		return line;
+	}
+	char *p = line + 1;
+	while (isdigit((unsigned char)*p)) {
+		p++;
+	}
+	return *p == ':' ? p + 1 : line;
+}
+
 static char *trim(char *s) {
 	while (*s == ' ' || *s == '\t') {
 		s++;
@@ -337,6 +350,9 @@ static bool parse(char *text, lyrics_t *out) {
 		}
 		line = trim(line);
 		strip_word_stamps(line);
+		if (time_count > 0) {
+			line = trim(skip_voice(line));
+		}
 
 		if (synced) {
 			for (int i = 0; i < time_count; i++) {
