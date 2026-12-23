@@ -70,6 +70,7 @@
 #include "src/gui/streaming/radiopage.h"
 #include "src/gui/library/search.h"
 #include "src/gui/settings/settings.h"
+#include "src/gui/settings/modulespage.h"
 #include "src/gui/settings/systempage.h"
 #include "src/gui/shell/setupwifi.h"
 #include "src/gui/shell/welcome.h"
@@ -596,6 +597,7 @@ void gui_init(gui_config_t *cfg) {
 	devoptions_screen = lv_obj_create(NULL);
 	processespage_screen = lv_obj_create(NULL);
 	systempage_screen = lv_obj_create(NULL);
+	modulespage_screen = lv_obj_create(NULL);
 	sysinfo_screen = lv_obj_create(NULL);
 	libraryscan_screen = lv_obj_create(NULL);
 	musicsettings_screen = lv_obj_create(NULL);
