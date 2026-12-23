@@ -1827,14 +1827,14 @@ bool library_album_info(const char *album, library_album_info_t *out) {
 	}
 
 	// The artist and the genre of the first track, as library_album_artist()
-	// picks it; the year as ALBUM_GROUP_YEAR works it out for the Albums list.
+	// picks it; the year as ALBUM_GROUP_YEAR works it out for the Albums list; the length
+	// only when every track has one, since a sum with gaps in it would be wrong.
 	pthread_mutex_lock(&db_lock);
 	bool found = false;
 	sqlite3_stmt *stmt = NULL;
 	if (db && sqlite3_prepare_v2(db,
 								 "SELECT COALESCE(NULLIF(album_artist,''), artist), genre,"
-								 " (SELECT MAX(CASE WHEN year > 0 THEN year END) FROM MEDIA_TABLE WHERE " ALBUM_VALUE_MATCH
-								 ") FROM MEDIA_TABLE WHERE " ALBUM_VALUE_MATCH " ORDER BY COALESCE(disc,1), dis_id LIMIT 1",
+								 " (SELECT MAX(CASE WHEN year > 0 THEN year END) FROM MEDIA_TABLE WHERE " ALBUM_VALUE_MATCH "), (SELECT CASE WHEN COUNT(*) = COUNT(duration) THEN SUM(duration) END FROM MEDIA_TABLE WHERE " ALBUM_VALUE_MATCH ") FROM MEDIA_TABLE WHERE " ALBUM_VALUE_MATCH " ORDER BY COALESCE(disc,1), dis_id LIMIT 1",
 								 -1, &stmt, NULL) == SQLITE_OK) {
 		sqlite3_bind_text(stmt, 1, album, -1, SQLITE_TRANSIENT);
 		if (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -1843,6 +1843,7 @@ bool library_album_info(const char *album, library_album_info_t *out) {
 			snprintf(out->artist, sizeof(out->artist), "%s", artist ? (const char *)artist : "");
 			snprintf(out->genre, sizeof(out->genre), "%s", genre ? (const char *)genre : "");
 			out->year = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? 0 : sqlite3_column_int(stmt, 2);
+			out->seconds = (long)sqlite3_column_int64(stmt, 3); // 0 for NULL
 			found = true;
 		}
 		sqlite3_finalize(stmt);

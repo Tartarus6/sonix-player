@@ -367,14 +367,16 @@ bool library_track_names(const char *path, char *title_out, size_t title_size, c
 bool library_album_artist(const char *album, char *out, size_t size);
 
 // What the head of an album's page says about it: the artist it is credited
-// to (as library_album_artist() names it), the genre of its first track, and
-// its year -- the latest any of its tracks carries, the same year the Albums
-// list sorts it by. Empty strings and a year of 0 for what the tags do not
-// say. False when the album has no tracks. `album` is an album value.
+// to (as library_album_artist() names it), the genre of its first track, its
+// year -- the latest any of its tracks carries, the same year the Albums list
+// sorts it by -- and the length of all its tracks together. Empty strings and a
+// year of 0 for what the tags do not say, and a length of 0 when any track's is
+// not known. False when the album has no tracks. `album` is an album value.
 typedef struct {
 	char artist[256];
 	char genre[128];
 	int year;
+	long seconds;
 } library_album_info_t;
 bool library_album_info(const char *album, library_album_info_t *out);
 

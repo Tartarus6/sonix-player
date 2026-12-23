@@ -105,11 +105,13 @@ lv_obj_t *medialist_albums_screen;
 #define ALBUM_PLACES_MAX 3000
 
 // The head an album's page opens with in the alternative layout: the cover as
-// large as the width allows, and under it the title, the artist, the genre and
-// the year. It scrolls away with the rows.
+// large as the width allows, and under it the title, the artist, the genre, the
+// year and the length. It scrolls away with the rows.
 #define HEAD_COVER_SIZE 300
 #define HEAD_GAP 24		// between the head and the first row (or heading)
 #define HEAD_TITLE_LINES 2
+// ...and how many the genre, year and length under it may take.
+#define HEAD_META_LINES 2
 // The three ways to start the record, in a row under the year: shuffle, play
 // and one track at random into the queue -- what circle-play offers on the
 // other lists, out where the thumb is. Play is a filled pill with its name on
@@ -298,7 +300,7 @@ typedef struct {
 	// tap starts -- and these only move them further down the page. See
 	// row_y().
 	int head_height;	  // the album head and the gap under it; 0 with no head
-	lv_obj_t *head;		  // the head: cover, title, artist, genre and year
+	lv_obj_t *head;		  // the head: cover, title, artist, genre, year and length
 	lv_obj_t *head_cover;
 	lv_obj_t *head_title;
 	lv_obj_t *head_artist;
@@ -426,7 +428,7 @@ static bool show_artist;
 static int artist_lists = MEDIALIST_ARTIST_ALL;
 
 // "Alternative album view": an album's tracks open under a head with its cover,
-// title, artist, genre and year, and the rows carry track numbers instead of
+// title, artist, genre, year and length, and the rows carry track numbers instead of
 // covers. Off by default.
 static bool album_head;
 
@@ -4463,8 +4465,8 @@ static lv_obj_t *head_play_button(lv_obj_t *parent, lv_event_cb_t cb, panel_t *p
 	return button;
 }
 
-// The head above an album's tracks: its cover, title, artist, genre and year,
-// and the three ways to start it. Built for the album being opened and thrown
+// The head above an album's tracks: its cover, title, artist, genre, year and
+// length, and the three ways to start it. Built for the album being opened and thrown
 // away with it.
 static void head_build(panel_t *p) {
 	head_clear(p);
@@ -4520,16 +4522,26 @@ static void head_build(panel_t *p) {
 		p->head_artist = head_line(p->head, width, info.artist, &font_ui_24, 1);
 	}
 
+	// Genre, year and length, whichever of them are known, with a dot between.
+	char year[16] = "";
+	if (info.year > 0) {
+		snprintf(year, sizeof(year), "%d", info.year);
+	}
+	char length[16] = "";
+	if (info.seconds > 0) {
+		formatDoubleSeconds((double)info.seconds, length, sizeof(length));
+	}
+	const char *parts[] = {info.genre, year, length};
 	char meta[200] = "";
-	if (info.genre[0] && info.year > 0) {
-		snprintf(meta, sizeof(meta), "%s \xC2\xB7 %d", info.genre, info.year);
-	} else if (info.genre[0]) {
-		snprintf(meta, sizeof(meta), "%s", info.genre);
-	} else if (info.year > 0) {
-		snprintf(meta, sizeof(meta), "%d", info.year);
+	size_t used = 0;
+	for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+		if (parts[i][0]) {
+			used += (size_t)snprintf(meta + used, sizeof(meta) - used, "%s%s", used ? " \xC2\xB7 " : "", parts[i]);
+		}
 	}
 	if (meta[0]) {
-		p->head_meta = head_line(p->head, width, meta, &font_ui_20, 1);
+		// Two lines at most, so a long genre does not cut off the year and the length.
+		p->head_meta = head_line(p->head, width, meta, &font_ui_20, HEAD_META_LINES);
 		lv_obj_add_style(p->head_meta, &theme_style_text_dim, 0);
 	}
 
