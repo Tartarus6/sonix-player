@@ -276,8 +276,46 @@ static bool add_line(sortable_t **lines, int *count, int *cap, int32_t ms, const
 	return true;
 }
 
+// Some taggers lose the backslash of an escaped line break, which leaves timed
+// lyrics as one long line with an "n" where each break belongs:
+// "[00:03.73] Chain, chainn[00:05.86] Chain". The breaks are put back, in
+// place, when the text has none and an "n" stands before every later stamp.
+static void restore_line_breaks(char *text) {
+	const char *nl = strchr(text, '\n');
+	if (nl && nl[strspn(nl, " \t\r\n")]) {
+		return;
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		bool after_stamp = line_has_time(text); // a stamp at the start, or right behind another, needs no break
+		for (char *p = strchr(text, '['); p;) {
+			char *end = strchr(p, ']');
+			if (!end) {
+				break;
+			}
+			int32_t ms;
+			if (!parse_time(p + 1, (size_t)(end - p - 1), &ms)) {
+				p = strchr(p + 1, '[');
+				after_stamp = false;
+				continue;
+			}
+			if (!after_stamp) {
+				if (pass == 0 && p[-1] != 'n') {
+					return;
+				}
+				if (pass == 1) {
+					p[-1] = '\n';
+				}
+			}
+			after_stamp = end[1] == '[';
+			p = strchr(end + 1, '[');
+		}
+	}
+}
+
 // Splits `text` (kept as the arena) into lines.
 static bool parse(char *text, lyrics_t *out) {
+	restore_line_breaks(text);
+
 	bool synced = false;
 	for (char *p = text; *p;) {
 		char *nl = strchr(p, '\n');
