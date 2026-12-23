@@ -1,0 +1,105 @@
+diff --git a/src/misc/lv_text_ap.c b/src/misc/lv_text_ap.c
+index 5bd9b00..661bf4d 100644
+--- a/src/misc/lv_text_ap.c
++++ b/src/misc/lv_text_ap.c
+@@ -9,6 +9,7 @@
+ 
+ #include "lv_text_ap.h"
+ #include "lv_text_private.h"
++#include "src/gui/fonts/tamil.h"
+ 
+ /*********************
+  *      DEFINES
+@@ -141,6 +142,16 @@ size_t lv_text_ap_strlen(const char * txt)
+ }
+ 
+ void lv_text_ap_proc(const char * txt, char * txt_out)
++{
++    if(!txt || !txt_out) {
++        return;
++    }
++
++    lv_text_ap_join(txt, txt_out);
++    tamil_shape(txt_out, txt_out);    /*Never longer than its input*/
++}
++
++void lv_text_ap_join(const char * txt, char * txt_out)
+ {
+     uint32_t txt_length = 0;
+     uint32_t index_current, idx_next, idx_previous, i, j;
+diff --git a/src/misc/lv_text_ap.h b/src/misc/lv_text_ap.h
+index fc009c3..068643e 100644
+--- a/src/misc/lv_text_ap.h
++++ b/src/misc/lv_text_ap.h
+@@ -59,10 +59,18 @@ size_t lv_text_ap_strlen(const char * txt);
+  *
+  * Returns early if @p txt or @p txt_out are null
+  *
+- * @note Non-Arabic/Persian characters are copied to the output unchanged.
++ * Tamil letters are replaced with the codes of the Tamil face as well.
++ *
++ * @note Other characters are copied to the output unchanged.
+  */
+ void lv_text_ap_proc(const char * txt, char * txt_out);
+ 
++/**
++ * The Arabic/Persian half of lv_text_ap_proc() alone, for text that is going
++ * to be read back: a text field's.
++ */
++void lv_text_ap_join(const char * txt, char * txt_out);
++
+ /**********************
+  *      MACROS
+  **********************/
+diff --git a/src/widgets/label/lv_label.c b/src/widgets/label/lv_label.c
+index fe89f49..6061028 100644
+--- a/src/widgets/label/lv_label.c
++++ b/src/widgets/label/lv_label.c
+@@ -56,6 +56,9 @@ static void set_ofs_x_anim(void * obj, int32_t v);
+ static void set_ofs_y_anim(void * obj, int32_t v);
+ static size_t get_text_length(const char * text);
+ static void copy_text_to_label(lv_label_t * label, const char * text);
++#if LV_USE_ARABIC_PERSIAN_CHARS
++    static void process_text(lv_label_t * label, const char * text);
++#endif
+ static lv_text_flag_t get_label_flags(lv_label_t * label);
+ static void calculate_x_coordinate(int32_t * x, const lv_text_align_t align, const char * txt,
+                                    uint32_t length, const lv_font_t * font, lv_area_t * txt_coords, lv_text_attributes_t * attributes);
+@@ -1062,7 +1065,7 @@ static void set_text_internal(lv_obj_t * obj, const char * text)
+         if(label->text == NULL) return;
+ 
+ #if LV_USE_ARABIC_PERSIAN_CHARS
+-        lv_text_ap_proc(label->text, label->text);
++        process_text(label, label->text);
+ #endif
+ 
+     }
+@@ -1507,12 +1510,27 @@ static void copy_text_to_label(lv_label_t * label, const char * text)
+     LV_ASSERT(label != NULL);
+     LV_ASSERT(text != NULL);
+ #if LV_USE_ARABIC_PERSIAN_CHARS
+-    lv_text_ap_proc(text, label->text);
++    process_text(label, text);
+ #else
+     lv_strcpy(label->text, text);
+ #endif
+ }
+ 
++#if LV_USE_ARABIC_PERSIAN_CHARS
++static void process_text(lv_label_t * label, const char * text)
++{
++#if LV_USE_TEXTAREA
++    /*What a text field shows is what lv_textarea_get_text() returns: Tamil stays as it was typed*/
++    lv_obj_t * parent = lv_obj_get_parent((lv_obj_t *)label);
++    if(parent && lv_obj_check_type(parent, &lv_textarea_class)) {
++        lv_text_ap_join(text, label->text);
++        return;
++    }
++#endif
++    lv_text_ap_proc(text, label->text);
++}
++#endif
++
+ static lv_text_flag_t get_label_flags(lv_label_t * label)
+ {
+     LV_ASSERT(label != NULL);
