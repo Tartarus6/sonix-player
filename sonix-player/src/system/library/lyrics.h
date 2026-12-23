@@ -14,7 +14,8 @@
 //
 // The text may be LRC, with [mm:ss.xx] stamps and an [offset:] tag, in which
 // case the lines are timed and sorted by time; otherwise every line is kept as
-// it is, untimed. A file on the card may be UTF-8 (with or without a BOM),
+// it is, untimed. The word stamps and voice labels ("v1:") of enhanced LRC are
+// left out of the text. A file on the card may be UTF-8 (with or without a BOM),
 // UTF-16 with a BOM, or Latin-1.
 
 typedef struct {
