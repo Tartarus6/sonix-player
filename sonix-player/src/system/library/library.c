@@ -1851,6 +1851,24 @@ bool library_album_info(const char *album, library_album_info_t *out) {
 	return found;
 }
 
+int library_album_year(const char *album) {
+	if (!album || !album[0]) {
+		return 0;
+	}
+	pthread_mutex_lock(&db_lock);
+	int year = 0;
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT MAX(CASE WHEN year > 0 THEN year END) FROM MEDIA_TABLE WHERE " ALBUM_VALUE_MATCH, -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, album, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			year = sqlite3_column_int(stmt, 0); // 0 for NULL
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return year;
+}
+
 int library_album_places(const char *album, uint16_t *disc, uint16_t *track, int max) {
 	if (!album || !album[0]) {
 		return 0;
@@ -2658,6 +2676,19 @@ static bool search_pattern(const char *query, char *out, size_t size) {
 	return true;
 }
 
+// The ORDER BY of an album list, over ALBUM_GROUP_TABLE g: by name, or by year
+// with the albums of one year by name.
+static void album_order_sql(char *out, size_t size, library_order_t order) {
+	const char *by_name = list_uses_sortkey(LIBRARY_LIST_ALBUMS) ? "sortkey" : "album COLLATE listorder";
+	if (order == LIBRARY_ORDER_YEAR) {
+		snprintf(out, size, YEAR_KEY_UP(ALBUM_GROUP_YEAR) ", %s", by_name);
+	} else if (order == LIBRARY_ORDER_YEAR_DESC) {
+		snprintf(out, size, YEAR_KEY_DOWN(ALBUM_GROUP_YEAR) ", %s", by_name);
+	} else {
+		snprintf(out, size, "%s", by_name);
+	}
+}
+
 static void list_sql(char *sql, size_t size, const char *select, library_list_t kind, library_filter_t filter,
 					 const char *value, library_order_t order) {
 	const char *col = filter_column(filter);
@@ -2760,6 +2791,9 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 		return;
 	}
 
+	char album_order[384];
+	album_order_sql(album_order, sizeof(album_order), order);
+
 	// One artist's or one genre's records, rather than their tracks: the album
 	// list narrowed to the albums with at least one track of theirs.
 	// ALBUM_GROUP_TABLE holds the albums and their sort keys, and which of them
@@ -2769,10 +2803,10 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 	if (kind == LIBRARY_LIST_ALBUMS && col && value &&
 		(filter == LIBRARY_FILTER_ARTIST || filter == LIBRARY_FILTER_ALBUM_ARTIST || filter == LIBRARY_FILTER_GENRE)) {
 		snprintf(sql, size,
-				 "SELECT %s FROM ALBUM_GROUP_TABLE WHERE album <> ''"
+				 "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE album <> ''"
 				 " AND (album, album_key) IN (SELECT album, album_key FROM MEDIA_TABLE WHERE %s)"
 				 " ORDER BY %s",
-				 select, filter_where(filter), list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
+				 select, filter_where(filter), album_order);
 		return;
 	}
 
@@ -2790,9 +2824,7 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 	}
 	// Every record by year, the albums of one year by name.
 	if ((order == LIBRARY_ORDER_YEAR || order == LIBRARY_ORDER_YEAR_DESC) && kind == LIBRARY_LIST_ALBUMS) {
-		snprintf(sql, size, "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE album <> '' ORDER BY %s, %s", select,
-				 order == LIBRARY_ORDER_YEAR ? YEAR_KEY_UP(ALBUM_GROUP_YEAR) : YEAR_KEY_DOWN(ALBUM_GROUP_YEAR),
-				 list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
+		snprintf(sql, size, "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE album <> '' ORDER BY %s", select, album_order);
 		return;
 	}
 	if (order == LIBRARY_ORDER_ADDED && (kind == LIBRARY_LIST_ARTISTS || kind == LIBRARY_LIST_ALBUM_ARTISTS)) {

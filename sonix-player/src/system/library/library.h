@@ -291,8 +291,9 @@ typedef enum {
 	LIBRARY_ORDER_ADDED,	   // by when the file landed on the card, oldest
 							   // first; all tracks, albums, artists and album
 							   // artists only (a row is as new as its newest file)
-	LIBRARY_ORDER_YEAR,		   // by release year, earliest first; all tracks and
-							   // all albums only (an album's year is its tracks'
+	LIBRARY_ORDER_YEAR,		   // by release year, earliest first; all tracks,
+							   // all albums and the albums of one artist or one
+							   // genre only (an album's year is its tracks'
 							   // latest). Rows with no year come last.
 	LIBRARY_ORDER_YEAR_DESC,   // the same, latest first, and still with the rows
 							   // that have no year last -- which is why it is an
@@ -377,6 +378,10 @@ typedef struct {
 	int year;
 } library_album_info_t;
 bool library_album_info(const char *album, library_album_info_t *out);
+
+// That year alone, answered from the album index without reading a track: what
+// a row of an album list asks for. 0 when no track carries one.
+int library_album_year(const char *album);
 
 // The disc and the track number of every track of one album, in the order its
 // track list runs (by disc, then by track number), into disc[] and track[].

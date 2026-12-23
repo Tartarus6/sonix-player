@@ -77,6 +77,11 @@ bool medialist_show_artist(void);
 int medialist_artist_lists(void);
 void medialist_set_show_artist(bool on, int lists);
 
+// The line under an album's title: its release year and `artist`, "1959 - Miles
+// Davis", or whichever of the two there is; empty with neither. `album` is an
+// album value (see library.h) and `artist` may be NULL.
+void medialist_album_line(const char *album, const char *artist, char *out, size_t size);
+
 // How the player's own list of `kind` narrowed by `filter` is ordered right now:
 // by name or by date, which way round, and an artist's tracks grouped by
 // record or not. What SonixLink follows, so a list on the phone reads in the
