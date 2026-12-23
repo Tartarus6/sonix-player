@@ -302,7 +302,7 @@ assets/R3PII/                           (and assets/R1/, the same shape)
 │           │   ├── streaming-keys.bin   Tidal / Qobuz / Podcast Index / Last.fm keys, sealed - see "Streaming keys" below.
 │           │   ├── system-info.json     required: names the player, and the packer writes to it
 │           │   └── GB*-Database.dat     the Game Boy ROM databases
-│           ├── fonts/               default.otf, bold.otf, then japanese, korean, thai, arabic and hebrew .otf, each with a -bold;
+│           ├── fonts/               default.otf, bold.otf, then japanese, korean, thai, arabic, hebrew and tamil (.ttf), each with a -bold;
 │           │                        ebook/ holds Bookerly for the EPUB reader
 │           └── gui/                 some of the .png assets the UI loads at runtime (Flappy Bird, the remap pictures,
 │                                    the donation QR codes) - the rest are inside the binary.
@@ -496,6 +496,7 @@ build needs no Python at all. Re-run the script only when its input changes.
 | `src/system/device/tzrules.c` | the system's tzdata (`/usr/share/zoneinfo`) | `tools/tz_rules.py` |
 | `ZAP_POINTS` in `src/system/device/chargescreen.c` | `assets/icons/zap-device-off.svg` | `tools/charge_zap.py` prints the table, to paste in |
 | `src/system/input/jpdict_data.c`, `jpdict_data.h` | the default dictionary of `lv_ime_jp_lite.c` | `tools/gen_jpdict.py` |
+| `tamil.ttf`, `tamil-bold.ttf` in the three `fonts` folders, `src/gui/fonts/tamil_table.h` | the static Noto Sans Tamil, Regular and Bold | `tools/gen_tamil_font.py` |
 
 ```bash
 pip install cairosvg pillow
@@ -508,6 +509,9 @@ python3 tools/tz_rules.py > src/system/device/tzrules.c
 python3 tools/charge_zap.py
 
 python3 tools/gen_jpdict.py path/to/lv_ime_jp_lite.c
+
+pip install fonttools uharfbuzz
+python3 tools/gen_tamil_font.py path/to/noto-sans-tamil
 ```
 
 The Japanese dictionary is the default one of `lv_ime_jp_lite.c`
@@ -516,6 +520,12 @@ includes SKK-JISYO.S (https://github.com/skk-dev). The notices at the top of
 `lv_ime_jp_lite.c`, which give both under the GNU General Public License version 3,
 are copied into `jpdict_data.c` as they are, and the script records the exact
 upstream there.
+
+The Tamil faces are [Noto Sans Tamil](https://github.com/notofonts/tamil), under
+the SIL Open Font License (`tamil-OFL.txt`, next to them), with every consonant
+and vowel sign put together as one glyph: LVGL does not shape Tamil by itself.
+`make test` checks the code that picks those glyphs, and
+`tests/compare_tamil.py` the result against HarfBuzz.
 
 
 ## Source code tree
@@ -548,6 +558,8 @@ sonix-player/
 │   │   
 │   │
 │   ├── launcher/                    sonix_launch.c: runs the player, reboots when it exits
+│   │
+│   ├── lvgl-patches/                applied by the Makefile to the LVGL it downloads
 │   │
 │   ├── rockboxdev/                  builds the MIPS cross toolchain, first `make target` only
 │   │   ├── toolchain-patches/       three patches gcc and binutils needed on a modern host
@@ -597,6 +609,8 @@ sonix-player/
 │   │   │   └── streaming/           Tidal, Qobuz, radio and podcast clients, downloads, OPML, caches
 │   │   │
 │   │   └── main.c                   entry point: display, input, and the startup order
+│   │
+│   ├── tests/                       unit tests, run by `make test`
 │   │
 │   ├── tools/                       generators, seal_streamkeys.py, the multitouch patches for the stock
 │   │                                touch drivers, and system-libs/, the build of the system libraries
