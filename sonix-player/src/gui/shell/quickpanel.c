@@ -437,6 +437,14 @@ static void refresh_audio_buttons(void);
 
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
+	// A mode that keeps the sheet shut can begin while it is open: the
+	// Bluetooth receiver starts when a sender connects, which can be seconds
+	// after its page opened. A finger on the sheet keeps it until it
+	// lifts; quickpanel_drag_end() then puts it away.
+	if (panel_open && !drag_active && quickpanel_blocked()) {
+		quickpanel_close();
+		return;
+	}
 	refresh_now_playing_card();
 	// The circles can be turned off by something other than a tap while the
 	// panel is open -- line out ends when its jack is pulled or when Bluetooth
@@ -731,6 +739,11 @@ void quickpanel_drag_end(void) {
 		open = travel > 0;
 	}
 
+	// Pulled down before the mode began and let go after.
+	if (quickpanel_blocked()) {
+		open = false;
+	}
+
 	panel_open = open;
 	if (open) {
 		lv_timer_resume(poll_timer);
@@ -760,10 +773,8 @@ static void panel_drag_cb(lv_event_t *e) {
 	}
 	lv_event_code_t code = lv_event_get_code(e);
 
-	if (quickpanel_blocked()) {
-		return;
-	}
-
+	// quickpanel_blocked() is not asked here: it is about opening the sheet, and
+	// one that is already open must always be able to go.
 	if (code == LV_EVENT_PRESSED) {
 		lv_indev_get_point(indev, &start);
 		tracking = panel_open;

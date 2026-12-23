@@ -5037,7 +5037,7 @@ static void panel_edge_drag_cb(lv_event_t *e) {
 	lv_event_code_t code = lv_event_get_code(e);
 	if (code == LV_EVENT_PRESSED) {
 		lv_indev_get_point(indev, &start);
-		tracking = !quickpanel_is_open();
+		tracking = !quickpanel_is_open() && !quickpanel_blocked();
 		engaged = false;
 		return;
 	}
