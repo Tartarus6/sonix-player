@@ -379,9 +379,15 @@ static void row_bind(row_t *row, int index, const hit_t *hit) {
 	library_album_title(hit->name, shown, sizeof(shown));
 	lv_label_set_text(row->title, shown);
 
-	// Who it is by, under the title: a track's artist, an album's artist.
-	if (current_cat != CAT_ARTISTS && hit->artist[0]) {
-		lv_label_set_text(row->subtitle, hit->artist);
+	// Under the title: a track's artist, an album's year and artist.
+	char line[sizeof(hit->artist) + 32] = "";
+	if (current_cat == CAT_ALBUMS) {
+		medialist_album_line(hit->name, hit->artist, line, sizeof(line));
+	} else if (current_cat == CAT_TRACKS) {
+		snprintf(line, sizeof(line), "%s", hit->artist);
+	}
+	if (line[0]) {
+		lv_label_set_text(row->subtitle, line);
 		lv_obj_set_hidden(row->subtitle, false);
 	} else {
 		lv_obj_set_hidden(row->subtitle, true);

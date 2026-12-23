@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "src/gui/library/medialist.h"
 #include "src/gui/nowplaying/cover.h"
 #include "src/gui/nowplaying/coverloader.h"
 #include "src/gui/fonts/fonts.h"
@@ -1007,8 +1008,13 @@ static void relayout(void) {
 static void refresh_title(void) {
 	const cf_row_t *album = album_at(centre);
 	// The row's name is the album's value (name and key, see library.h).
-	char shown[256];
+	char shown[256 + 16];
 	library_album_title(album ? album->name : "", shown, sizeof(shown));
+	int year = album ? library_album_year(album->name) : 0;
+	if (year > 0) {
+		size_t used = strlen(shown);
+		snprintf(shown + used, sizeof(shown) - used, " \xC2\xB7 %d", year);
+	}
 	scrolltext_set(title_label, shown);
 	if (album_count <= 0) {
 		lv_obj_set_hidden(empty_label, false);
@@ -1227,9 +1233,9 @@ static void back_fill(const char *album) {
 	library_index_window(back_ix, 0, CF_BACK_ROWS, track_fill_cb, &fill);
 	back_count = library_index_count(back_ix);
 
-	if (fill.artist[0]) {
-		lv_label_set_text(back_sub, fill.artist);
-	}
+	char line[sizeof(fill.artist) + 32];
+	medialist_album_line(back_album, fill.artist, line, sizeof(line));
+	lv_label_set_text(back_sub, line);
 	if (fill.written > 0) {
 		// The last row keeps no hairline: a line under the final entry reads as
 		// a row that failed to load.
