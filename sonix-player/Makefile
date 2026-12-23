@@ -48,6 +48,19 @@ $(error wrong LVGL version)
 endif
 endif
 
+# The changes this player needs in LVGL, applied to the checkout once: a patch
+# that can be taken back out is one that is already in. The ceiling keeps git
+# from taking an lvgl/ without a .git of its own for a part of this repository.
+LVGL_PATCHES = $(sort $(wildcard $(CURDIR)/lvgl-patches/*.patch))
+LVGL_PATCH_FAILED := $(shell cd "$(LVGL_DIR)" && export GIT_CEILING_DIRECTORIES="$(CURDIR)" && \
+					for p in $(LVGL_PATCHES); do \
+						git apply -R --check "$$p" 2>/dev/null || git apply "$$p" || echo "$$p"; \
+					done)
+ifneq ($(LVGL_PATCH_FAILED),)
+$(warning Remove the lvgl directory and run make again to fetch a clean one.)
+$(error cannot patch LVGL with $(LVGL_PATCH_FAILED))
+endif
+
 # Compile flags.
 #
 #   -DLV_CONF_INCLUDE_SIMPLE=1  lets lv_conf.h be included as "lv_conf.h".
@@ -272,6 +285,13 @@ build_host/%.opp: src/%.cpp
 build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@
+
+# The unit tests, on the host. They need neither LVGL nor SDL.
+.PHONY: test
+test:
+	@mkdir -p build_host
+	$(CC) -g -Wall -Wextra -fsanitize=address,undefined -I. -o build_host/test_tamil tests/test_tamil.c src/gui/fonts/tamil.c
+	./build_host/test_tamil
 
 target: $(TARGET_BIN) $(LAUNCH_BIN) compile_commands.json
 
