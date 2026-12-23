@@ -218,6 +218,7 @@ typedef struct {
 	// Replaced from the player's own menu: the step back reopens the player
 	// over it, as leaving any page opened from there does.
 	bool from_player;
+	library_index_spec_t album_list; // the panel's, below
 } panel_step_t;
 
 #define PANEL_BACK_DEPTH 6
@@ -274,6 +275,9 @@ typedef struct {
 	// Inside one album: the artist it is credited to, so a track is only
 	// credited when its own artist is someone else.
 	char album_artist[128];
+	// ...and the artist's album list it was opened from, which is what "play
+	// albums back to back" goes on in. Not valid when it came from elsewhere.
+	library_index_spec_t album_list;
 	char title[160];
 	bool from_paths; // filled by medialist_open_paths: not a query, cannot reorder
 	// The playlist this list came from, empty when it came from anywhere else.
@@ -2590,6 +2594,20 @@ static library_filter_t filter_for(library_list_t kind) {
 	}
 }
 
+// The album list the album about to be opened belongs to, set around the
+// medialist_open() that opens it. NULL when the caller has none to name.
+static const library_index_spec_t *opening_from_list;
+
+// The list of one artist's records a panel shows, for the album opened from it.
+// Not valid on any other list: an album from those is followed by the next one
+// in the library.
+static void artist_album_list(const panel_t *p, library_index_spec_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (p->kind == LIBRARY_LIST_ALBUMS && !p->from_paths && (p->filter == LIBRARY_FILTER_ARTIST || p->filter == LIBRARY_FILTER_ALBUM_ARTIST)) {
+		library_index_describe(p->ix, out);
+	}
+}
+
 static void row_clicked_cb(lv_event_t *e) {
 	if (player_sheet_drag_active() || switcher_back_drag_active() || pulldown_active()) {
 		return; // a swipe across the list, not a tap
@@ -2679,7 +2697,7 @@ static void row_clicked_cb(lv_event_t *e) {
 			// If this list is an album, say so: "play consecutive albums"
 			// needs to know which record is ending to pick the next one.
 			if (p->filter == LIBRARY_FILTER_ALBUM) {
-				playlist_set_album(p->filter_value);
+				playlist_set_album_from(p->filter_value, &p->album_list);
 			}
 			player_refresh_now_playing();
 		} else {
@@ -2698,7 +2716,11 @@ static void row_clicked_cb(lv_event_t *e) {
 		medialist_open(name, LIBRARY_LIST_ALBUMS, filter_for(p->kind), name);
 		return;
 	}
+	library_index_spec_t list;
+	artist_album_list(p, &list);
+	opening_from_list = &list;
 	medialist_open(name, LIBRARY_LIST_TRACKS, filter_for(p->kind), name);
+	opening_from_list = NULL;
 }
 
 // One of the small transparent glyph buttons that sit on the title row.
@@ -3212,7 +3234,7 @@ static void stamp_last_album(const panel_t *p) {
 	// One album's tracks end on that album, as they do when a row of it is
 	// tapped (row_clicked_cb).
 	if (p->kind == LIBRARY_LIST_TRACKS && p->filter == LIBRARY_FILTER_ALBUM && !p->from_paths) {
-		playlist_set_album(p->filter_value);
+		playlist_set_album_from(p->filter_value, &p->album_list);
 		return;
 	}
 	const char *name = NULL;
@@ -4837,6 +4859,7 @@ static void panel_push_step(panel_t *p) {
 	snprintf(step->title, sizeof(step->title), "%s", p->title);
 	step->scroll = lv_obj_get_scroll_y(p->list);
 	step->from_player = false;
+	step->album_list = p->album_list;
 }
 
 static void panel_note_step(panel_t *p, const char *signature) {
@@ -4892,7 +4915,9 @@ static bool panel_back_guard(void) {
 	panel_step_t step = p->back[--p->back_count];
 	opening_step_back = true;
 	step_back_scroll = step.scroll;
+	opening_from_list = &step.album_list;
 	medialist_open(step.title, step.kind, step.filter, step.value[0] ? step.value : NULL);
+	opening_from_list = NULL;
 	opening_step_back = false;
 	step_back_scroll = -1;
 	if (step.from_player) {
@@ -4965,6 +4990,19 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 		library_album_artist(p->filter_value, p->album_artist, sizeof(p->album_artist));
 	} else {
 		p->album_artist[0] = '\0';
+	}
+
+	// "Show album" names no list: the page keeps the one it had if it already
+	// shows the album, and takes the queue's if the album is what is playing.
+	if (kind != LIBRARY_LIST_TRACKS || filter != LIBRARY_FILTER_ALBUM) {
+		p->album_list.valid = false;
+	} else if (opening_from_list) {
+		p->album_list = *opening_from_list;
+	} else if (last_unchanged != p && !reopening_resorted) {
+		p->album_list.valid = false;
+		if (library_album_same(playlist_album(), p->filter_value)) {
+			playlist_album_list(&p->album_list);
+		}
 	}
 
 	// Coming back to the very list that was open before? Then put the user
