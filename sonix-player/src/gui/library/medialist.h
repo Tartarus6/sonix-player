@@ -34,7 +34,7 @@ bool medialist_album_view(void);
 void medialist_set_album_view(bool on);
 
 // "Alternative album view": an album's tracks open under a head with its
-// cover, title, artist, genre and year and three buttons -- shuffle, play and a
+// cover, title, artist, genre, year and length and three buttons -- shuffle, play and a
 // track into the queue, circle-play's choices -- which scrolls away with the
 // rows. The page takes the sleeve's colour, and the rows carry track numbers
 // instead of covers. Off by default; Music > Library. On a record of more
