@@ -19,10 +19,11 @@
 //   thai.otf      MiSans Thai
 //   arabic.otf    MiSans Arabic
 //   hebrew.otf    Noto Sans Hebrew
+//   tamil.ttf     Noto Sans Tamil, with its letters ready-made
 //   japanese.otf  FOT-Rodin, for kana, kanji and CJK punctuation when the
 //                 interface is in Japanese
 //
-// The last five each have a -bold file for the bold sizes, optional like
+// The last six each have a -bold file for the bold sizes, optional like
 // bold.otf. fonts_init() opens them once and builds one fallback chain per
 // size: default answers first, Korean, Thai, etc. fill in what it lacks.
 // In Japanese, Rodin answers the CJK letters ahead of default (see fonts.c).
@@ -33,6 +34,8 @@
 // Arabic is drawn right to left and in its joined forms by LVGL itself
 // (LV_USE_BIDI and LV_USE_ARABIC_PERSIAN_CHARS in lv_conf.h); the face only
 // has to carry the presentation forms, which MiSans Arabic does.
+// Tamil letters are swapped for the glyphs of tamil.ttf at the same point (see
+// tamil.h).
 //
 // These are real objects, not pointers, so `&font_ui_24` is a valid
 // lv_font_t * at every call site.

@@ -467,40 +467,31 @@ static char *one_line(const char *text) {
 	return copy;
 }
 
-// Whether `label` already shows `text`. A label keeps Arabic in its joined
-// forms (LV_USE_ARABIC_PERSIAN_CHARS), never as it was set, so a line with
-// Arabic in it is put in those forms before the two are compared. Otherwise
-// an Arabic title would look new every time the same words came in, and its
-// scroll would start again from the beginning each time.
-static bool label_shows(lv_obj_t *label, const char *text) {
-	const char *current = lv_label_get_text(label);
-	if (!current) {
-		return false;
-	}
-	if (strcmp(current, text) == 0) {
-		return true;
-	}
+// `text` as a label keeps it: never as it was set, but with Arabic in its
+// joined forms and Tamil in the codes of its face (LV_USE_ARABIC_PERSIAN_CHARS
+// and lvgl-patches/tamil.patch). A line has to be put in that form before it is
+// compared with what a label shows -- otherwise such a title would look new
+// every time the same words came in, and its scroll would start again from the
+// beginning each time -- and before it is measured. Returns `text` itself when
+// it has neither script, otherwise a copy the caller frees.
+static char *as_shown(const char *text) {
 #if LV_USE_ARABIC_PERSIAN_CHARS
 	// The Arabic block, U+0600 to U+06FF, is the code points whose UTF-8
-	// starts with 0xD8 to 0xDB.
+	// starts with 0xD8 to 0xDB. The Tamil one, U+0B80 to U+0BFF, is those
+	// starting with 0xE0 and then 0xAE or 0xAF.
 	const unsigned char *p = (const unsigned char *)text;
-	while (*p && (*p < 0xD8 || *p > 0xDB)) {
+	while (*p && (*p < 0xD8 || *p > 0xDB) && !(p[0] == 0xE0 && (p[1] == 0xAE || p[1] == 0xAF))) {
 		p++;
 	}
-	if (!*p) {
-		return false;
+	if (*p) {
+		char *shown = malloc(lv_text_ap_strlen(text) + 1);
+		if (shown) {
+			lv_text_ap_proc(text, shown);
+			return shown;
+		}
 	}
-	char *joined = malloc(lv_text_ap_strlen(text) + 1);
-	if (!joined) {
-		return false;
-	}
-	lv_text_ap_proc(text, joined);
-	bool same = strcmp(current, joined) == 0;
-	free(joined);
-	return same;
-#else
-	return false;
 #endif
+	return (char *)text;
 }
 
 void scrolltext_set(lv_obj_t *label, const char *text) {
@@ -511,7 +502,12 @@ void scrolltext_set(lv_obj_t *label, const char *text) {
 		text = "";
 	}
 	char *line = one_line(text);
-	if (label_shows(label, line)) {
+	char *shown = as_shown(line);
+	const char *current = lv_label_get_text(label);
+	if (current && (strcmp(current, line) == 0 || strcmp(current, shown) == 0)) {
+		if (shown != line) {
+			free(shown);
+		}
 		if (line != text) {
 			free(line);
 		}
@@ -527,9 +523,12 @@ void scrolltext_set(lv_obj_t *label, const char *text) {
 	// The duration first: changing it rebuilds the scroll animation, so doing
 	// it before the text means the text change is the last word and the
 	// animation it builds is the one that stays.
-	apply_duration(label, line);
+	apply_duration(label, shown);
 	lv_label_set_text(label, line);
 	fade_update(label);
+	if (shown != line) {
+		free(shown);
+	}
 	if (line != text) {
 		free(line);
 	}

@@ -54,6 +54,8 @@ typedef struct {
 	// Letters drawn this much higher than the file places them, in
 	// thousandths of the size. See ARABIC_RAISE.
 	int raise_per_mille;
+	// Drawn at this much of the size asked for, in hundredths. See TAMIL_SCALE.
+	int scale_percent;
 	const char *regular; // the files found, or NULL
 	const char *bold;
 	bool used;
@@ -66,16 +68,25 @@ typedef struct {
 // deepest of the common letters ends where the line does.
 #define ARABIC_RAISE 105
 
+// Noto Sans Tamil goes down to 0.32 em -- the tails of the vowel signs, and of
+// plain letters too -- and is cut off the same way, by less.
+#define TAMIL_RAISE 40
+
+// Its letters are also wider than the Latin ones next to them, and looked a
+// size too big: a little smaller, they match, and more of a title fits.
+#define TAMIL_SCALE 90
+
 // Rodin, for Japanese. Chained right behind the main face and silent unless
 // the interface is in Japanese; see japanese_ui below.
-static script_face_t japanese = {"Japanese", FACE_FILES("japanese"), FACE_FILES("japanese-bold"), 0, NULL, NULL,
+static script_face_t japanese = {"Japanese", FACE_FILES("japanese"), FACE_FILES("japanese-bold"), 0, 100, NULL, NULL,
 								 false};
 
 static script_face_t scripts[] = {
-	{"Korean", FACE_FILES("korean"), FACE_FILES("korean-bold"), 0, NULL, NULL, false},
-	{"Thai", FACE_FILES("thai"), FACE_FILES("thai-bold"), 0, NULL, NULL, false},
-	{"Arabic", FACE_FILES("arabic"), FACE_FILES("arabic-bold"), ARABIC_RAISE, NULL, NULL, false},
-	{"Hebrew", FACE_FILES("hebrew"), FACE_FILES("hebrew-bold"), 0, NULL, NULL, false},
+	{"Korean", FACE_FILES("korean"), FACE_FILES("korean-bold"), 0, 100, NULL, NULL, false},
+	{"Thai", FACE_FILES("thai"), FACE_FILES("thai-bold"), 0, 100, NULL, NULL, false},
+	{"Arabic", FACE_FILES("arabic"), FACE_FILES("arabic-bold"), ARABIC_RAISE, 100, NULL, NULL, false},
+	{"Hebrew", FACE_FILES("hebrew"), FACE_FILES("hebrew-bold"), 0, 100, NULL, NULL, false},
+	{"Tamil", FACE_FILES("tamil"), FACE_FILES("tamil-bold"), TAMIL_RAISE, TAMIL_SCALE, NULL, NULL, false},
 };
 
 #define SCRIPT_COUNT (sizeof(scripts) / sizeof(scripts[0]))
@@ -270,12 +281,13 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 
 	for (size_t i = 0; i < SCRIPT_COUNT; i++) {
 		script_face_t *script = &scripts[i];
+		int face_size = (size * script->scale_percent + 50) / 100;
 		lv_font_t *face = NULL;
 		if (ui->bold && script->bold) {
-			face = open_face(script->bold, size);
+			face = open_face(script->bold, face_size);
 		}
 		if (!face && script->regular) {
-			face = open_face(script->regular, size);
+			face = open_face(script->regular, face_size);
 		}
 		if (face) {
 			if (script->raise_per_mille) {
