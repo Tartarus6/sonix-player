@@ -4380,7 +4380,7 @@ static lv_obj_t *head_line(lv_obj_t *parent, int width, const char *text, const 
 	// As many lines as the text needs, up to `lines`: a fixed height of two
 	// would leave a blank line under every short title.
 	lv_point_t size;
-	lv_text_get_size(&size, text, font, 0, 0, width, LV_TEXT_FLAG_NONE);
+	lv_text_get_size(&size, lv_label_get_text(label), font, 0, 0, width, LV_TEXT_FLAG_NONE);
 	int line = lv_font_get_line_height(font);
 	int needed = line > 0 ? (size.y + line - 1) / line : 1;
 	if (needed < 1) {

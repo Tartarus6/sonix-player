@@ -66,6 +66,10 @@ typedef struct {
 // deepest of the common letters ends where the line does.
 #define ARABIC_RAISE 105
 
+// Noto Sans Tamil goes down to 0.32 em -- the tails of the vowel signs, and of
+// plain letters too -- and is cut off the same way, by less.
+#define TAMIL_RAISE 40
+
 // Rodin, for Japanese. Chained right behind the main face and silent unless
 // the interface is in Japanese; see japanese_ui below.
 static script_face_t japanese = {"Japanese", FACE_FILES("japanese"), FACE_FILES("japanese-bold"), 0, NULL, NULL,
@@ -76,6 +80,7 @@ static script_face_t scripts[] = {
 	{"Thai", FACE_FILES("thai"), FACE_FILES("thai-bold"), 0, NULL, NULL, false},
 	{"Arabic", FACE_FILES("arabic"), FACE_FILES("arabic-bold"), ARABIC_RAISE, NULL, NULL, false},
 	{"Hebrew", FACE_FILES("hebrew"), FACE_FILES("hebrew-bold"), 0, NULL, NULL, false},
+	{"Tamil", FACE_FILES("tamil"), FACE_FILES("tamil-bold"), TAMIL_RAISE, NULL, NULL, false},
 };
 
 #define SCRIPT_COUNT (sizeof(scripts) / sizeof(scripts[0]))
