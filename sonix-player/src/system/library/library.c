@@ -1921,39 +1921,10 @@ bool library_track_names(const char *path, char *title_out, size_t title_size, c
 	return found;
 }
 
-library_quality_t library_track_quality(const char *path, int *rate_out, int *bits_out) {
-	if (rate_out) {
-		*rate_out = 0;
-	}
-	if (bits_out) {
-		*bits_out = 0;
-	}
-	if (!path || !path[0]) {
-		return LIBRARY_QUALITY_NONE;
-	}
-
-	int format = -1, rate = 0, bits = 0;
-	pthread_mutex_lock(&db_lock);
-	sqlite3_stmt *stmt = NULL;
-	if (db && sqlite3_prepare_v2(db, "SELECT format, sample_rate, bit FROM MEDIA_TABLE WHERE path=? LIMIT 1", -1,
-								 &stmt, NULL) == SQLITE_OK) {
-		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
-		if (sqlite3_step(stmt) == SQLITE_ROW) {
-			format = sqlite3_column_int(stmt, 0);
-			rate = sqlite3_column_int(stmt, 1);
-			bits = sqlite3_column_int(stmt, 2);
-		}
-		sqlite3_finalize(stmt);
-	}
-	pthread_mutex_unlock(&db_lock);
-
-	if (rate_out) {
-		*rate_out = rate;
-	}
-	if (bits_out) {
-		*bits_out = bits;
-	}
-
+// The badge a stored format and its numbers earn. A lossless file whose numbers
+// are unknown earns none rather than a guess: no badge is better than a wrong
+// one.
+static library_quality_t quality_of(int format, int rate, int bits) {
 	switch (format) {
 	case FORMAT_DSD:
 		return LIBRARY_QUALITY_DSD;
@@ -1979,6 +1950,62 @@ library_quality_t library_track_quality(const char *path, int *rate_out, int *bi
 		return LIBRARY_QUALITY_NONE;
 	}
 	return (bits <= 16 && rate <= 44100) ? LIBRARY_QUALITY_CD : LIBRARY_QUALITY_HIFI;
+}
+
+// What the format codes are called on a track row. DSD gets its multiple of
+// 44.1 kHz added when the rate is known: DSD64, DSD128...
+static void format_name(int format, int rate, char *out, size_t size) {
+	static const char *const NAMES[] = {"WAV", "MP3", "FLAC", "OGG", "DSD", "AAC", "OPUS", "WV", "ALAC", "APE"};
+	if (format == FORMAT_DSD && rate >= 44100 * 64) {
+		snprintf(out, size, "DSD%d", rate / 44100);
+	} else if (format >= 0 && format < (int)(sizeof(NAMES) / sizeof(NAMES[0]))) {
+		snprintf(out, size, "%s", NAMES[format]);
+	} else {
+		out[0] = '\0';
+	}
+}
+
+bool library_track_audio(const char *path, library_track_audio_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (!path || !path[0]) {
+		return false;
+	}
+
+	bool found = false;
+	int format = -1, cue_id = 0;
+	sqlite3_int64 size = 0;
+	long duration = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT format, sample_rate, bit, size, duration, cue_id FROM MEDIA_TABLE WHERE path=? LIMIT 1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			found = true;
+			format = sqlite3_column_int(stmt, 0);
+			out->rate = sqlite3_column_int(stmt, 1);
+			out->bits = sqlite3_column_int(stmt, 2);
+			size = sqlite3_column_int64(stmt, 3);
+			duration = (long)sqlite3_column_int64(stmt, 4);
+			cue_id = sqlite3_column_int(stmt, 5);
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	if (!found) {
+		return false;
+	}
+
+	out->quality = quality_of(format, out->rate, out->bits);
+	out->lossy = out->quality == LIBRARY_QUALITY_LOSSY;
+	out->dsd = format == FORMAT_DSD;
+	format_name(format, out->rate, out->format, sizeof(out->format));
+	// The average over the whole file, tags and cover included. A track of a
+	// CUE sheet is a slice of a bigger file whose length is not stored, so it
+	// has none.
+	if (cue_id == 0 && size > 0 && duration > 0) {
+		out->kbps = (int)(size * 8 / duration / 1000);
+	}
+	return true;
 }
 
 long library_track_duration(const char *path) {
