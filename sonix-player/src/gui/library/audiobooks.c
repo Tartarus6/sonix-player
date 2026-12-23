@@ -1064,16 +1064,55 @@ static void section_loaded_cb(lv_event_t *e) {
 	}
 }
 
-static void build_section_page(gui_config_t *cfg) {
-	const grid_entry_t entries[] = {
+static gui_config_t *audiobook_grid_cfg;
+
+static bool audiobook_option_enabled(const char *id) {
+	char key[96];
+	snprintf(key, sizeof(key), "audiobooks.%s.enabled", id);
+	return config_get_bool("modules", key, true);
+}
+
+bool audiobook_option_visible(const char *id) { return audiobook_option_enabled(id); }
+void audiobook_option_set_visible(const char *id, bool visible) {
+	char key[96];
+	snprintf(key, sizeof(key), "audiobooks.%s.enabled", id);
+	config_set_bool("modules", key, visible);
+	config_save();
+}
+void audiobook_rebuild_tiles(void) {
+	if (!section_grid || !audiobook_grid_cfg) return;
+	const grid_entry_t all[] = {
 		{"audiobook_library", &icon_menu_audiobook_library, NULL, open_library},
 		{"audiobook_series", &icon_menu_audiobook_series, NULL, open_series},
 		{"audiobook_authors", &icon_menu_audiobook_author, NULL, open_authors},
 		{"audiobook_continue", &icon_menu_audiobook_continue, NULL, open_continue},
 	};
+	grid_entry_t entries[4];
+	int n = 0;
+	for (int i = 0; i < 4; i++) {
+		if (audiobook_option_enabled(all[i].label)) entries[n++] = all[i];
+	}
+	if (n == 0) { for (int i = 0; i < 4; i++) entries[n++] = all[i]; }
+	gridpage_set_entries(section_grid, audiobook_grid_cfg, entries, n, 2, 3, true);
+	lv_obj_invalidate(section_grid);
+}
+
+static void build_section_page(gui_config_t *cfg) {
+	audiobook_grid_cfg = cfg;
+	const grid_entry_t all[] = {
+		{"audiobook_library", &icon_menu_audiobook_library, NULL, open_library},
+		{"audiobook_series", &icon_menu_audiobook_series, NULL, open_series},
+		{"audiobook_authors", &icon_menu_audiobook_author, NULL, open_authors},
+		{"audiobook_continue", &icon_menu_audiobook_continue, NULL, open_continue},
+	};
+	grid_entry_t entries[4];
+	int n = 0;
+	for (int i = 0; i < 4; i++) {
+		if (audiobook_option_enabled(all[i].label)) entries[n++] = all[i];
+	}
+	if (n == 0) { for (int i = 0; i < 4; i++) entries[n++] = all[i]; }
 	// The Music page's grid of two by three, so the tiles are the same size.
-	section_grid =
-		gridpage_build(audiobooks_screen, cfg, entries, (int)(sizeof(entries) / sizeof(entries[0])), 2, 3, true);
+	section_grid = gridpage_build(audiobooks_screen, cfg, entries, n, 2, 3, true);
 	section_empty =
 		gridpage_empty_panel(audiobooks_screen, cfg, &icon_book_headphones, "audiobook_no_database", section_scan_cb);
 
