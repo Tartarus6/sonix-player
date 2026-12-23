@@ -267,6 +267,9 @@ static int cover_box_w, cover_box_h;   // the artwork spans the full screen widt
 #define PROGRESS_TRACK_HEIGHT 10 // as thick as every other slider
 #define PROGRESS_KNOB_GROW 9	 // how far the knob grows past the track
 #define PROGRESS_KNOB_RING 5
+// How far past the track a press still takes hold of the bar. Up it stops short
+// of the star, down it takes in most of the clocks, which do nothing of their own.
+#define PROGRESS_EXT_CLICK 32
 
 // How the shape of the track is drawn, and how much room it gets. The bars are
 // wide and well apart with rounded ends rather than a comb of hairlines: at
@@ -1240,17 +1243,17 @@ static bool playing_local_file(const device_state_t *state) {
 // stretched over the whole of it so that a press anywhere on the bars is a
 // press on the slider, with every part of it drawn as nothing. What is seen is
 // the waveform; what is dragged is the slider.
-// Leaves the shape of the track, where the panel above it overlaps it, to the
-// slider laid over it.
+// Leaves the presses meant for the progress slider to it where the panel above
+// overlaps them: on the shape of the track, or in the margin around the bar.
 static void cover_panel_hit_test_cb(lv_event_t *e) {
 	lv_hit_test_info_t *info = lv_event_get_hit_test_info(e);
-	if (!info || !wave_box || lv_obj_is_hidden(wave_box)) {
+	if (!info || !progress_slider || lv_obj_is_hidden(progress_slider)) {
 		return;
 	}
-	lv_area_t wave;
-	lv_obj_get_coords(wave_box, &wave);
+	lv_area_t bar;
+	lv_obj_get_click_area(progress_slider, &bar);
 	const lv_point_t *p = info->point;
-	if (p->x >= wave.x1 && p->x <= wave.x2 && p->y >= wave.y1 && p->y <= wave.y2) {
+	if (p->x >= bar.x1 && p->x <= bar.x2 && p->y >= bar.y1 && p->y <= bar.y2) {
 		info->res = false;
 	}
 }
@@ -1263,6 +1266,7 @@ static void slider_over_waveform(bool over) {
 	if (over && wave_box) {
 		lv_obj_set_parent(progress_slider, wave_box);
 		lv_obj_set_size(progress_slider, lv_pct(100), WAVE_HEIGHT);
+		lv_obj_set_ext_click_area(progress_slider, 0); // the box is tall enough, and clips it
 		lv_obj_align(progress_slider, LV_ALIGN_CENTER, 0, 0);
 		lv_obj_set_style_bg_opa(progress_slider, LV_OPA_TRANSP, LV_PART_MAIN);
 		lv_obj_set_style_bg_opa(progress_slider, LV_OPA_TRANSP, LV_PART_INDICATOR);
@@ -1276,6 +1280,7 @@ static void slider_over_waveform(bool over) {
 		lv_obj_move_to_index(progress_slider, lv_obj_get_index(wave_box) + 1);
 	}
 	lv_obj_set_size(progress_slider, lv_pct(100), PROGRESS_TRACK_HEIGHT);
+	lv_obj_set_ext_click_area(progress_slider, PROGRESS_EXT_CLICK);
 	lv_obj_remove_local_style_prop(progress_slider, LV_STYLE_BG_OPA, LV_PART_MAIN);
 	lv_obj_set_style_bg_opa(progress_slider, LV_OPA_30, LV_PART_MAIN);
 	lv_obj_remove_local_style_prop(progress_slider, LV_STYLE_BG_OPA, LV_PART_INDICATOR);
@@ -5252,6 +5257,7 @@ void player_init(gui_config_t *cfg) {
 	progress_slider = lv_slider_create(player_menu);
 	lv_obj_set_width(progress_slider, lv_pct(100));
 	lv_obj_set_height(progress_slider, PROGRESS_TRACK_HEIGHT);
+	lv_obj_set_ext_click_area(progress_slider, PROGRESS_EXT_CLICK);
 	lv_slider_set_range(progress_slider, 0, 1000);
 
 	lv_obj_set_style_radius(progress_slider, LV_RADIUS_CIRCLE, LV_PART_MAIN);
@@ -5308,6 +5314,7 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_style_radius(below_slider_group, 0, 0);
 	lv_obj_set_style_pad_all(below_slider_group, 0, 0);
 	lv_obj_set_scrollable(below_slider_group, false);
+	lv_obj_set_clickable(below_slider_group, false); // a press here is for the bar above
 
 	// Elapsed and total time, tucked under the two ends of the bar.
 	elapsed_label = lv_label_create(below_slider_group);
