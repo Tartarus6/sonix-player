@@ -251,6 +251,13 @@ typedef enum {
 	LIBRARY_LIST_MOST_PLAYED,
 } library_list_t;
 
+// A track's rating in half stars, 0 (none) to LIBRARY_RATING_MAX (five
+// stars), kept in the index by path like the play counts, so a rescan keeps
+// it. 0 clears it. False when it could not be written.
+#define LIBRARY_RATING_MAX 10
+int library_track_rating(const char *path);
+bool library_set_track_rating(const char *path, int stars);
+
 // Fills `out` with up to `max` names, in the collation's order (see above).
 // Returns how many were written.
 int library_list(library_list_t kind, char out[][256], int max);

@@ -37,4 +37,20 @@ void azindex_set_rows(azindex_t *ix, const int first[LIBRARY_INDEX_BUCKETS], int
 // The list moved: the strip shows, and goes again a moment after it stops.
 void azindex_flash(azindex_t *ix);
 
+// The strip's width, for a list that keeps its rows clear of a pinned strip.
+#define AZINDEX_BAR_WIDTH 28
+
+// Keeps the strip on screen for as long as it is enabled, instead of only while
+// the list moves.
+void azindex_set_pinned(azindex_t *ix, bool pinned);
+
+// For a list that holds only part of what it lists: `missing` is called with
+// the bucket of a letter the list holds no row for, once the finger lifts on
+// it, so the owner can fetch that part. Without it such a letter lands on its
+// neighbour, as before.
+void azindex_set_missing(azindex_t *ix, void (*missing)(int bucket));
+
+// Whether the strip is in use (the list is long enough and has its letters).
+bool azindex_enabled(const azindex_t *ix);
+
 #endif /* AZINDEX_H */

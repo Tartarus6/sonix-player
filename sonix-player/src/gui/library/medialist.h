@@ -118,6 +118,9 @@ void medialist_notify_now_playing(void);
 // Nothing happens when the list has not changed or no list is on screen.
 void medialist_refresh_visible(void);
 
+// A track's rating changed: the rows show their stars again.
+void medialist_ratings_changed(void);
+
 // The same track list, filled from an explicit set of paths rather than from
 // the index: what a playlist's contents are. There is no query behind it, so
 // this is the one list still held whole in RAM -- a playlist file is a few

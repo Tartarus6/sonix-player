@@ -64,6 +64,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 - **Cover colour** - the buttons and the bar take the main colour of the cover.
 - **Cover Flow** - swipe up from the bottom edge of the Music page to flip through your albums.
 - **Queue**, **Details** (format, bitrate, length, size, ReplayGain and more) and **Show album** from the menu.
+- **Ratings** - rate the track from the menu with whole or half stars, by tapping or sliding. The rating shows as a star and number beside the track in the lists, and is kept in the library on the card.
 - **Chapters** and **speed** when an audiobook or a podcast is playing.
 
 ## Lyrics
@@ -102,6 +103,8 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 
 - **Tidal** - sign in with the code on screen or the QR code. Low, High, CD and Hi-Res quality. Search, albums, artists, playlists, favourites, new releases, most streamed and recommended. You can add and remove favourites and manage your playlists from the player.
 - **Qobuz** - sign in with your account. MP3 320, FLAC 16/44.1, 24/96 and 24/192. Search, albums, artists, playlists, favourites and new releases. You can add and remove favourites and manage your playlists from the player.
+- **Subsonic** - your own music server: **Navidrome**, **Jellyfin** and **Emby** (with a Subsonic plugin), **Plex** (through the Plexsonic bridge), **Nextcloud Music**, and any other Subsonic server (Gonic, Ampache, Airsonic, LMS, Funkwhale...). Save as many servers as you like, each with its logo; Add new server asks which product first and says what it needs. Browse artists, albums (recently added, recently played, most played, random), playlists and all tracks, with search and the A-Z bar. Auto quality (the original file, a smaller stream only while the network can't keep up) or Original. Add to queue, add to the server's playlists, favourites and ratings saved on the server, lyrics from the server, and plays sent back to it (you can turn that off).
+  > **Downloads** - keep a song, an album or a playlist on the card, in its original quality with its lyrics, to listen with no network. They have their own All tracks, Albums and Playlists, apart from your own music.
 - **Radio** - thousands of stations by country, language or genre, plus search, favourites and recently played. MP3, AAC and FLAC stations.
   > **My stations** - write your own list in a `radio.txt` file in the root of the card, one station per line: `name, address`.
 - **ListenBrainz** - scrobbles what you listen to to ListenBrainz with a user token. Without Wi-Fi the plays are kept and sent the next time the player connects.

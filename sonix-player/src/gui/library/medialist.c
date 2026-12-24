@@ -23,6 +23,7 @@
 #include "src/gui/shell/pulldown.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/nowplaying/trackmenu.h"
+#include "src/gui/nowplaying/ratingcard.h"
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
 #include "src/system/playback/device_state.h"
@@ -193,6 +194,8 @@ typedef struct {
 	lv_obj_t *detail;	// the line under the title: the badge and the artist
 	lv_obj_t *quality;	// ...the badge, on track rows; NULL elsewhere
 	lv_obj_t *artist;	// ...and the artist, where "Show artist" asks for it
+	lv_obj_t *rating;	// the track's stars, a gold one and the number, before the length; NULL on name rows
+	lv_obj_t *rating_label;
 	lv_obj_t *duration; // the track's length, before the menu; NULL on name rows
 	lv_obj_t *menu_btn; // the ellipsis on track rows; NULL on name lists
 	lv_obj_t *chevron;	// the chevron on name rows; NULL on track rows
@@ -1085,6 +1088,25 @@ static void row_update_quality(panel_t *p, row_t *row, const char *path) {
 	lv_obj_set_hidden(row->quality, false);
 }
 
+// The track's rating before its length, a gold star and the number ("4.5"),
+// on rated tracks only: the title keeps the room everywhere else.
+static void row_update_rating(row_t *row, const char *path) {
+	if (!row->rating) {
+		return;
+	}
+	int halves = library_track_rating(path);
+	if (halves <= 0) {
+		lv_obj_set_hidden(row->rating, true);
+		return;
+	}
+	if (halves % 2) {
+		lv_label_set_text_fmt(row->rating_label, "%d.5", halves / 2);
+	} else {
+		lv_label_set_text_fmt(row->rating_label, "%d", halves / 2);
+	}
+	lv_obj_set_hidden(row->rating, false);
+}
+
 // The track's length beside the menu, as the scan stored it. Hidden when the
 // scan could not read it: no length is better than a wrong "0:00".
 static void row_update_duration(row_t *row, const char *path) {
@@ -1133,6 +1155,7 @@ static bool panel_shows_artist(const panel_t *p) {
 // neither, the line itself goes, so the title sits in the middle of the row.
 static void row_update_detail(panel_t *p, row_t *row, int index, const char *path) {
 	row_update_quality(p, row, path);
+	row_update_rating(row, path);
 	row_update_duration(row, path);
 
 	const char *artist = panel_shows_artist(p) ? row_artist_at(p, index) : NULL;
@@ -2009,6 +2032,8 @@ static void rebind_all_panels(void) {
 		window_update(p);
 	}
 }
+
+void medialist_ratings_changed(void) { rebind_all_panels(); }
 
 void medialist_set_quality_badges(bool on) {
 	load_view_settings();
@@ -3534,6 +3559,12 @@ static void menu_queue_action(void *user) {
 	}
 }
 
+// The track's stars (ratingcard.h).
+static void menu_rate_action(void *user) {
+	(void)user;
+	ratingcard_open(menu_path, menu_name);
+}
+
 static void menu_details_action(void *user) {
 	(void)user;
 	if (menu_path[0]) {
@@ -3589,7 +3620,7 @@ static void menu_btn_cb(lv_event_t *e) {
 		menu_album[0] = '\0';
 	}
 
-	popover_item_t items[5];
+	popover_item_t items[6]; // the five of before, and Rate
 	int n = 0;
 	// The two "add to" lines stay next to each other: they are the same kind
 	// of thing, and reading past one to reach the other is friction with no
@@ -3614,6 +3645,7 @@ static void menu_btn_cb(lv_event_t *e) {
 		items[n++] = (popover_item_t){"show_album", menu_album_action, NULL};
 	}
 
+	items[n++] = (popover_item_t){"rate_track", menu_rate_action, NULL};
 	items[n++] = (popover_item_t){"details", menu_details_action, NULL};
 	popover_show(button, items, n);
 }
@@ -3958,8 +3990,33 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 		// Only a track has a length; an album row would need the sum, and that
 		// is a different question (#13). Created after the text, which grows,
 		// so it sits against the menu and the title is cut before it.
+		row->rating = NULL;
+		row->rating_label = NULL;
 		row->duration = NULL;
 		if (is_tracks) {
+			row->rating = lv_obj_create(row->button);
+			lv_obj_remove_style_all(row->rating);
+			lv_obj_set_size(row->rating, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+			lv_obj_set_flex_flow(row->rating, LV_FLEX_FLOW_ROW);
+			lv_obj_set_flex_align(row->rating, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+			lv_obj_set_style_pad_column(row->rating, 3, 0);
+			lv_obj_set_scrollable(row->rating, false);
+			lv_obj_set_clickable(row->rating, false);
+			lv_obj_set_event_bubble(row->rating, true);
+			lv_obj_t *star = lv_image_create(row->rating);
+			lv_image_set_src(star, &icon_star_filled);
+			lv_obj_set_size(star, 18, 18);
+			lv_image_set_inner_align(star, LV_IMAGE_ALIGN_STRETCH);
+			lv_obj_set_style_image_recolor(star, lv_color_make(0xF5, 0xB4, 0x00), 0);
+			lv_obj_set_style_image_recolor_opa(star, LV_OPA_COVER, 0);
+			lv_obj_set_clickable(star, false);
+			row->rating_label = lv_label_create(row->rating);
+			lv_label_set_text(row->rating_label, "");
+			lv_obj_add_style(row->rating_label, &theme_style_text_dim, 0);
+			lv_obj_set_style_text_font(row->rating_label, &font_ui_18, 0);
+			lv_obj_set_clickable(row->rating_label, false);
+			lv_obj_set_hidden(row->rating, true);
+
 			row->duration = lv_label_create(row->button);
 			lv_label_set_text(row->duration, "");
 			lv_obj_add_style(row->duration, &theme_style_text_dim, 0);
@@ -4272,6 +4329,7 @@ static void page_paint(panel_t *p) {
 		local_color(row->label, LV_STYLE_TEXT_COLOR, 0, t, p->tint_ink);
 		local_color(row->artist, LV_STYLE_TEXT_COLOR, 0, t, p->tint_dim);
 		local_color(row->duration, LV_STYLE_TEXT_COLOR, 0, t, p->tint_dim);
+		local_color(row->rating_label, LV_STYLE_TEXT_COLOR, 0, t, p->tint_dim);
 		local_color(row->playmark, LV_STYLE_BG_COLOR, 0, t, p->tint_ink);
 		if (row->menu_btn) {
 			local_color(lv_obj_get_child(row->menu_btn, 0), LV_STYLE_IMAGE_RECOLOR, 0, t, p->tint_ink);
