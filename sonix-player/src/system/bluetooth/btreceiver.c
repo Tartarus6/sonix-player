@@ -198,7 +198,39 @@ static void publish_format(const char *device, const bt_stream_t *info) {
 // the capture loop
 // ---------------------------------------------------------------------------
 
-static snd_pcm_t *open_capture(const char *mac, unsigned rate, unsigned channels, unsigned bits) {
+// One open of the capture PCM in one sample format. Closed again on a refusal,
+// so the next format is tried on a fresh handle rather than on one whose
+// hw_params half failed.
+static snd_pcm_t *open_capture_as(const char *device, unsigned rate, unsigned channels, snd_pcm_format_t format) {
+	snd_pcm_t *pcm = NULL;
+	int err = snd_pcm_open(&pcm, device, SND_PCM_STREAM_CAPTURE, 0);
+	if (err < 0) {
+		fprintf(stderr, "btreceiver: %s would not open for capture: %s\n", device, snd_strerror(err));
+		return NULL;
+	}
+	err = snd_pcm_set_params(pcm, format, SND_PCM_ACCESS_RW_INTERLEAVED, (unsigned)channels, (unsigned)rate,
+							 0, // no resampling: the rate is the sender's and has to stay it
+							 (unsigned)capture_ms() * 1000u);
+	if (err < 0) {
+		fprintf(stderr, "btreceiver: %u Hz %u ch %s refused: %s\n", rate, channels, snd_pcm_format_name(format), snd_strerror(err));
+		snd_pcm_close(pcm);
+		return NULL;
+	}
+	return pcm;
+}
+
+// Opens the capture PCM and says, in `format_out`, which sample format the
+// frames will actually come out in. That is not always what the sender is
+// sending: the caller sizes its buffers and converts by the format returned
+// here, never by the bit depth bluealsa reported.
+//
+// 24-bit is the case that matters. aptX HD and LDAC decode to 24-bit samples
+// in a 32-bit word (S24_4LE): neither three bytes a sample nor S16, and a
+// capture opened or sized as either turns the stream into noise. So 24 and 32
+// are asked for as S32 first (the high 24 bits carry the sample), then as
+// S24_LE (the low 24), and S16 is only the last resort, when nothing wider is
+// accepted.
+static snd_pcm_t *open_capture(const char *mac, unsigned rate, unsigned channels, unsigned bits, snd_pcm_format_t *format_out) {
 	char device[96];
 	snprintf(device, sizeof(device), "bluealsa:DEV=%s,PROFILE=a2dp", mac);
 
@@ -206,24 +238,30 @@ static snd_pcm_t *open_capture(const char *mac, unsigned rate, unsigned channels
 	// the bluealsa plugin picks the A2DP sink PCM for a capture stream and the
 	// source PCM for a playback one, so the same name means the headphones in
 	// one place and the phone in the other.
-	snd_pcm_t *pcm = NULL;
-	int err = snd_pcm_open(&pcm, device, SND_PCM_STREAM_CAPTURE, 0);
-	if (err < 0) {
-		fprintf(stderr, "btreceiver: %s would not open for capture: %s\n", device, snd_strerror(err));
-		return NULL;
-	}
+	static const snd_pcm_format_t wide_first[] = {SND_PCM_FORMAT_S32_LE, SND_PCM_FORMAT_S24_LE, SND_PCM_FORMAT_S16_LE};
+	static const snd_pcm_format_t narrow_first[] = {SND_PCM_FORMAT_S16_LE, SND_PCM_FORMAT_S32_LE};
+	const snd_pcm_format_t *order = bits > 16 ? wide_first : narrow_first;
+	size_t count = bits > 16 ? sizeof(wide_first) / sizeof(wide_first[0]) : sizeof(narrow_first) / sizeof(narrow_first[0]);
 
-	snd_pcm_format_t format = (bits == 32) ? SND_PCM_FORMAT_S32_LE : SND_PCM_FORMAT_S16_LE;
-	err = snd_pcm_set_params(pcm, format, SND_PCM_ACCESS_RW_INTERLEAVED, (unsigned)channels, (unsigned)rate,
-							 0, // no resampling: the rate is the sender's and has to stay it
-							 (unsigned)capture_ms() * 1000u);
-	if (err < 0) {
-		fprintf(stderr, "btreceiver: %u Hz %u ch %u bit refused: %s\n", rate, channels, bits, snd_strerror(err));
-		snd_pcm_close(pcm);
-		return NULL;
+	for (size_t i = 0; i < count; i++) {
+		snd_pcm_t *pcm = open_capture_as(device, rate, channels, order[i]);
+		if (pcm) {
+			*format_out = order[i];
+			if (i > 0) {
+				fprintf(stderr, "btreceiver: capturing %u bit as %s\n", bits, snd_pcm_format_name(order[i]));
+			}
+			return pcm;
+		}
 	}
-	return pcm;
+	return NULL;
 }
+
+// How the captured frames become the 32-bit words the DAC takes.
+typedef enum {
+	CONVERT_NONE, // already what the output was opened with
+	CONVERT_16,	  // S16: into the top half of a 32-bit word
+	CONVERT_24,	  // S24_LE: the low 24 bits of a 32-bit word, moved to the top
+} convert_t;
 
 // How often the loop asks bluealsa what it is decoding, to notice a change the
 // ALSA handle has not reported yet.
@@ -270,24 +308,28 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 	unsigned in_bits = info.bits ? info.bits : FALLBACK_BITS;
 	publish_format(name, &info);
 
-	snd_pcm_t *pcm = open_capture(mac, rate, channels, in_bits);
+	snd_pcm_format_t cap_format = SND_PCM_FORMAT_S16_LE;
+	snd_pcm_t *pcm = open_capture(mac, rate, channels, in_bits, &cap_format);
 	if (!pcm) {
 		return SESSION_NO_PCM;
 	}
 
 	// The output, and the same widening the AirPlay receiver needs: this DAC
 	// takes 32-bit words, so 16-bit frames are left-justified into the top half
-	// of one rather than handed over as they came. Asked in that order because
-	// 32 is the path the hardware is known to take.
-	bool widen = false;
-	bool opened = false;
+	// of one rather than handed over as they came, and S24_LE frames are moved
+	// up a byte. 32 is asked first because it is the path the hardware is known
+	// to take; a 16-bit capture may fall back to a 16-bit output as it came.
+	//
+	// Everything below goes by `cap_format`, what the PCM was opened with, not
+	// by `in_bits`, what bluealsa said the link carries: the two differ when the
+	// capture had to settle for another format.
+	convert_t convert = CONVERT_NONE;
 	int buffer_ms = output_ms();
-	if (in_bits == 16) {
-		opened = audio_external_begin_latency((int)rate, (int)channels, 32, buffer_ms);
-		widen = opened;
-	}
-	if (!opened) {
-		opened = audio_external_begin_latency((int)rate, (int)channels, (int)in_bits, buffer_ms);
+	bool opened = audio_external_begin_latency((int)rate, (int)channels, 32, buffer_ms);
+	if (opened) {
+		convert = cap_format == SND_PCM_FORMAT_S16_LE ? CONVERT_16 : cap_format == SND_PCM_FORMAT_S24_LE ? CONVERT_24 : CONVERT_NONE;
+	} else if (cap_format == SND_PCM_FORMAT_S16_LE) {
+		opened = audio_external_begin_latency((int)rate, (int)channels, 16, buffer_ms);
 	}
 	if (!opened) {
 		fprintf(stderr, "btreceiver: the output would not take %u Hz %u bit\n", rate, in_bits);
@@ -295,8 +337,11 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 		snd_pcm_close(pcm);
 		return SESSION_OVER;
 	}
+	bool widen = convert != CONVERT_NONE;
 
-	size_t in_frame = (size_t)channels * (in_bits / 8);
+	// The real size of a captured frame: S24_LE and S32_LE both take four bytes
+	// a sample, whatever the width of the sample inside.
+	size_t in_frame = (size_t)channels * (size_t)(snd_pcm_format_physical_width(cap_format) / 8);
 	void *chunk = malloc(CHUNK_FRAMES * in_frame);
 	int32_t *wide = widen ? malloc(CHUNK_FRAMES * (size_t)channels * sizeof(int32_t)) : NULL;
 	if (!chunk || (widen && !wide)) {
@@ -397,10 +442,18 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 		}
 		pthread_mutex_unlock(&lock);
 
-		if (widen) {
+		if (convert == CONVERT_16) {
 			const int16_t *src = chunk;
 			for (snd_pcm_sframes_t i = 0; i < got * (snd_pcm_sframes_t)channels; i++) {
 				wide[i] = (int32_t)((uint32_t)(uint16_t)src[i] << 16);
+			}
+			audio_external_write(wide, (int)got);
+		} else if (convert == CONVERT_24) {
+			// The top byte of an S24_LE word is padding (sign or zero, by
+			// driver); shifting it out leaves the sample left-justified.
+			const uint32_t *src = chunk;
+			for (snd_pcm_sframes_t i = 0; i < got * (snd_pcm_sframes_t)channels; i++) {
+				wide[i] = (int32_t)(src[i] << 8);
 			}
 			audio_external_write(wide, (int)got);
 		} else {
