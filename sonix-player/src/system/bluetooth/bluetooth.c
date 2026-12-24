@@ -866,9 +866,15 @@ static bool ensure_bluetoothd(void) {
 		// writes to and the log listens on -- so nothing changes about where
 		// its output goes, and with the log off it goes nowhere, as on the
 		// firmware.
-		char *argv[5] = {(char *)"bluetoothd", (char *)"-E", (char *)"-C", NULL, NULL};
+		//
+		// Without the MIDI plugin, which this player has no use for. It asks bluez
+		// to reconnect over LE to every paired device that lists MIDI, and a Linux
+		// computer does. While such a device is away the chip listens for it half
+		// of the time, for good, and an aptX HD stream coming in then loses more
+		// than a third of its packets.
+		char *argv[6] = {(char *)"bluetoothd", (char *)"-E", (char *)"-C", (char *)"--noplugin=midi", NULL, NULL};
 		if (btlog_enabled()) {
-			argv[3] = (char *)"-d";
+			argv[4] = (char *)"-d";
 		}
 		spawn_daemon(BLUETOOTHD_BIN, argv);
 	}
