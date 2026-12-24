@@ -1,0 +1,9 @@
+## Review journey
+
+1. The first round found the app never dispatched Play for nested artist and album items, and `ChangeFolder` rejected the browse root. We stripped the index before `/item`, accepted the root, capped root listings at three children, and deduplicated folder entries.
+2. The second round found a wrong breadcrumb in `SetBrowsedPlayer` and a UID cache that cleared on folder changes. We sent depth zero, added a reset callback for re-selection, kept the cache across navigation, and logged D-Bus error names.
+3. The third round found a use-after-free for superseded replies, a bus-wide cancel, and a 128-folder cap. We scoped pending cleanup to the player, scoped cancel to the destination, and raised the folder cap to 4096.
+4. The fourth round found the count PDU reported one page instead of the folder total, folders advertised Play without a Play method, and no test for a repeated `SetBrowsedPlayer`. We read `NumberOfItems`, set `Playable` false on folders, and added guard tests.
+5. The fifth round checked the two wires. D-Bus alignment and AVCTP framing could close the connection. We tightened the writers and added byte-level cases.
+6. The sixth round found the deferred reply wrote twice, the total never reached AVRCP, the deferred PDU skipped the clamp, and `ChangePath` read its UID four bytes early. We suppressed the immediate write, read the total synchronously, clamped the deferred PDU and corrected the offset.
+7. The seventh round found the daemon called MPRIS `TrackList` while the app exposes `MediaFolder1`, counted folders on the player path instead of the folder path, played a synthetic URI, and never changed the browsed folder. We rewrote the bridge to the app interfaces, passed folder paths, played item object paths, and wired `ChangeFolder`.

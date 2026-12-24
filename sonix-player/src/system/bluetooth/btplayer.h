@@ -37,6 +37,11 @@ void btplayer_init(void);
 
 // Unregisters and closes the connection. Safe to call when nothing was ever
 // registered.
+// Drop the current BlueZ registration and connect again. bluez replaces its
+// media player objects when bluetoothd restarts; a D-Bus connection that stays
+// alive through that restart would otherwise leave the car with no metadata.
+void btplayer_reset(void);
+
 void btplayer_stop(void);
 
 // Records that a transport command is being carried out now, and says whether

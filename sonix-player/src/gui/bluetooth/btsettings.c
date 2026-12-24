@@ -29,6 +29,7 @@ lv_obj_t *btsettings_screen;
 #define CORNER_BTN_SIZE 56
 
 static lv_obj_t *bt_switch;
+static lv_obj_t *car_switch;
 static lv_obj_t *status_label;
 static lv_obj_t *paired_label;
 static lv_obj_t *paired_list;
@@ -173,6 +174,10 @@ static void refresh_status_label(void) {
 		return;
 	}
 
+	if (bluetooth_car_mode_restarting()) {
+		lv_label_set_text(status_label, tr("bt_car_mode_switching"));
+		return;
+	}
 	if (bluetooth_busy()) {
 		lv_label_set_text(status_label, bluetooth_get_enabled() ? tr("turning_on") : tr("bt_turning_off"));
 		return;
@@ -576,6 +581,12 @@ static void rebuild_lists(void) {
 // Controls
 // ---------------------------------------------------------------------------
 
+static void car_changed_cb(lv_event_t *e) {
+	(void)e;
+	bool on = lv_obj_has_state(car_switch, LV_STATE_CHECKED);
+	bluetooth_car_mode_set(on);
+}
+
 static void switch_changed_cb(lv_event_t *e) {
 	(void)e;
 	bool on = lv_obj_has_state(bt_switch, LV_STATE_CHECKED);
@@ -636,11 +647,20 @@ static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
 
 	bool on = bluetooth_get_enabled();
-	if (lv_obj_has_state(bt_switch, LV_STATE_CHECKED) != on) {
+	if (bt_switch && lv_obj_has_state(bt_switch, LV_STATE_CHECKED) != on) {
 		if (on) {
 			lv_obj_add_state(bt_switch, LV_STATE_CHECKED);
 		} else {
 			lv_obj_remove_state(bt_switch, LV_STATE_CHECKED);
+		}
+	}
+
+	bool car = bluetooth_car_mode_get();
+	if (car_switch && lv_obj_has_state(car_switch, LV_STATE_CHECKED) != car) {
+		if (car) {
+			lv_obj_add_state(car_switch, LV_STATE_CHECKED);
+		} else {
+			lv_obj_remove_state(car_switch, LV_STATE_CHECKED);
 		}
 	}
 
@@ -797,6 +817,11 @@ void btsettings_init(gui_config_t *cfg) {
 	settingsrow_toggle(container, "bluetooth", &bt_switch, switch_changed_cb);
 	if (bluetooth_get_enabled()) {
 		lv_obj_add_state(bt_switch, LV_STATE_CHECKED);
+	}
+
+	settingsrow_toggle(container, "bt_car_mode", &car_switch, car_changed_cb);
+	if (bluetooth_car_mode_get()) {
+		lv_obj_add_state(car_switch, LV_STATE_CHECKED);
 	}
 
 	status_label = lv_label_create(container);
