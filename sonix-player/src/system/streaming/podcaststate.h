@@ -94,6 +94,16 @@ int podcaststate_in_progress(podcaststate_t *out, int max);
 // `image` is the podcast's artwork, for "Continue listening".
 void podcaststate_set_played_episode(const podcast_episode_t *episode, const char *image, bool played);
 
+// Marks a batch of catalogue episodes in one local database transaction. The
+// caller supplies episodes already present in its view; this never fetches a
+// feed. Returns the number changed, or -1 when the state database could not be
+// updated.
+int podcaststate_set_played_episodes(const podcast_episode_t *episodes, int count, const char *image, bool played);
+
+// Marks episodes kept on the card by their file paths in one local transaction.
+// Like the catalogue form, this performs no feed request.
+int podcaststate_set_played_paths(const char *const *paths, int count, bool played);
+
 // A number that changes whenever a state is written: a page showing states
 // draws them again when it moves.
 unsigned podcaststate_revision(void);

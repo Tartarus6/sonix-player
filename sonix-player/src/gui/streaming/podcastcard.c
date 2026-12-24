@@ -29,6 +29,7 @@
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/device/system.h"
 #include "src/system/library/metadata.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/playlist.h"
@@ -455,6 +456,7 @@ typedef struct {
 	lv_obj_t *more_spinner; // the catalogue's: the next step coming
 	lv_obj_t *loader;		// the catalogue's: the first step coming
 	lv_obj_t *empty_label;
+	lv_obj_t *mark_all_btn; // mark the loaded To Hear list, local or followed
 	lv_obj_t *corner_btn;
 	lv_obj_t *corner_icon; // sort on the card, follow on the catalogue
 	// Choosing several episodes: a long press on a row starts it, a tap then
@@ -955,6 +957,30 @@ static void rows_invalidate(page_t *p) {
 	}
 }
 
+static void mark_all_update(page_t *p) {
+	if (!p->page) {
+		return;
+	}
+	bool source_ready = !p->feed ||
+					((!feed_loading) && open_feed.id > 0 && podcastsubs_is_followed(open_feed.id));
+	bool show = p->mark_all_btn && !p->selecting && p->filter == FILTER_UNHEARD && p->shown_count > 0 &&
+				storage_sd_ready() && storage_sd_writable() && source_ready;
+	if (p->mark_all_btn) {
+		lv_obj_set_hidden(p->mark_all_btn, !show);
+	}
+	// Keep the final rows clear of the fixed footer button or selection action.
+	int bottom = g_cfg->padding;
+	if (p->selecting) {
+		bottom += SEL_FAB_SIZE + 12;
+	} else if (show) {
+		bottom += 56 + 12;
+	}
+	lv_obj_set_style_pad_bottom(p->page, bottom, 0);
+	if (show) {
+		lv_obj_move_foreground(p->mark_all_btn);
+	}
+}
+
 static void feed_request(int want, bool with_info);
 
 // The next step of the catalogue's list, once the scroll nears its end.
@@ -1096,6 +1122,7 @@ static void refill(page_t *p, bool keep_scroll) {
 	apply_filter(p);
 	paint_pills(p);
 	refresh_hero(p);
+	mark_all_update(p);
 	rows_invalidate(p);
 	lv_obj_set_height(p->body, p->shown_count > 0 ? p->shown_count * EP_ROW_PITCH : 1);
 
@@ -1399,6 +1426,77 @@ static void mark_cb(void *user) {
 	refill(p, true);
 }
 
+static void mark_all_heard_cb(lv_event_t *event) {
+	page_t *p = lv_event_get_user_data(event);
+	if (!p || (p != &card_page && p != &feed_page) || p->filter != FILTER_UNHEARD || p->selecting ||
+		p->shown_count <= 0 || !storage_sd_ready() || !storage_sd_writable()) {
+		return;
+	}
+
+	int changed;
+	if (p->feed) {
+		if (feed_loading || open_feed.id <= 0 || !podcastsubs_is_followed(open_feed.id)) {
+			return;
+		}
+		// Work only from episodes already loaded in this view. In particular,
+		// do not ask the catalogue/RSS layer to refresh the feed here.
+		podcast_episode_t *items = malloc((size_t)p->shown_count * sizeof(*items));
+		if (!items) {
+			toast_error(tr("card_write_failed"));
+			return;
+		}
+		int count = 0;
+		for (int i = 0; i < p->count; i++) {
+			episode_t *episode = &p->episodes[i];
+			if (episode->played || episode->item < 0) {
+				continue;
+			}
+			const podcast_episode_t *item = podcastpage_feed_episode(episode->item);
+			if (item) {
+				items[count++] = *item;
+			}
+		}
+		changed = podcaststate_set_played_episodes(items, count, open_feed.image, true);
+		free(items);
+	} else {
+		// The local card is already the loaded episode list; persist only those
+		// paths, without asking Podcast Index or the RSS layer for anything.
+		const char **paths = malloc((size_t)p->shown_count * sizeof(*paths));
+		if (!paths) {
+			toast_error(tr("card_write_failed"));
+			return;
+		}
+		int count = 0;
+		for (int i = 0; i < p->shown_count; i++) {
+			const episode_t *episode = &p->episodes[p->shown[i]];
+			if (episode->path && episode->path[0]) {
+				paths[count++] = episode->path;
+			}
+		}
+		changed = podcaststate_set_played_paths(paths, count, true);
+		free(paths);
+	}
+	if (changed < 0) {
+		toast_error(tr("card_write_failed"));
+		return;
+	}
+	for (int i = 0; i < p->shown_count; i++) {
+		episode_t *episode = &p->episodes[p->shown[i]];
+		if (!episode->played) {
+			episode->played = true;
+			episode->position = 0;
+			episode->started = true;
+		}
+	}
+	p->states_seen = podcaststate_revision();
+	if (p->feed) {
+		feed_read_states();
+	} else {
+		card_find_resume(p);
+	}
+	refill(p, true);
+}
+
 static void play_next_cb(void *user) {
 	(void)user;
 	episode_t *e = menu_episode();
@@ -1541,9 +1639,8 @@ static void selection_show(page_t *p) {
 	if (p->selecting) {
 		lv_obj_move_foreground(p->sel_action_btn);
 	}
-	// Room under the last row while the round button is up, so that row can be
-	// scrolled clear of it.
-	lv_obj_set_style_pad_bottom(p->page, p->selecting ? g_cfg->padding + SEL_FAB_SIZE + 12 : g_cfg->padding, 0);
+	// Room under the last row while a fixed footer/action is visible.
+	mark_all_update(p);
 	rows_invalidate(p);
 	window_update(p);
 }
@@ -1718,6 +1815,7 @@ static void feed_request(int want, bool with_info) {
 		lv_obj_set_hidden(feed_page.loader, feed_page.count > 0);
 		lv_obj_set_hidden(feed_page.more_spinner, feed_page.count == 0);
 		lv_obj_set_hidden(feed_page.empty_label, true);
+		mark_all_update(&feed_page);
 	}
 }
 
@@ -1849,6 +1947,7 @@ static void corner_cb(lv_event_t *e) {
 		podcastsubs_follow(&open_feed);
 		gui_notify_popup(tr("podcast_now_following"));
 	}
+	mark_all_update(p);
 	refresh_corner(p);
 }
 
@@ -2278,6 +2377,24 @@ static void build_page(page_t *p, gui_config_t *cfg) {
 	lv_obj_add_style(p->empty_label, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(p->empty_label, &font_ui_22, 0);
 	lv_obj_set_hidden(p->empty_label, true);
+
+	p->mark_all_btn = lv_btn_create(p->screen);
+	lv_obj_set_size(p->mark_all_btn, width, 56);
+	lv_obj_set_style_radius(p->mark_all_btn, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_shadow_width(p->mark_all_btn, 0, 0);
+	lv_obj_set_style_border_width(p->mark_all_btn, 0, 0);
+	lv_obj_set_style_pad_all(p->mark_all_btn, 8, 0);
+	lv_obj_add_style(p->mark_all_btn, &theme_style_accent_bg, 0);
+	lv_obj_align(p->mark_all_btn, LV_ALIGN_BOTTOM_MID, 0, -cfg->padding - 6);
+	lv_obj_add_event_cb(p->mark_all_btn, mark_all_heard_cb, LV_EVENT_CLICKED, p);
+	lv_obj_t *label = lv_label_create(p->mark_all_btn);
+	lv_label_set_text(label, tr("podcast_mark_all_heard"));
+	lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+	lv_obj_set_width(label, width - 32);
+	lv_obj_set_style_text_font(label, &font_ui_20, 0);
+	lv_obj_set_style_text_color(label, lv_color_white(), 0);
+	lv_obj_center(label);
+	lv_obj_set_hidden(p->mark_all_btn, true);
 
 	// What acts on the chosen episodes, a disc in the bottom right corner as on
 	// the library lists: red for deleting them from the card, the accent for

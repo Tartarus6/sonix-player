@@ -19,6 +19,7 @@
 #include "src/system/core/logging.h"
 #include "src/system/bluetooth/btlog.h"
 #include "src/system/device/sysserver.h"
+#include "src/system/streaming/podcaststate.h"
 #include "src/system/audio/usbaudio.h"
 #include "src/system/core/utils.h"
 
@@ -705,6 +706,9 @@ static void storage_export(void) {
 	// of play would otherwise read as "the track ended, start it again".
 	device_state_note_storage_gone();
 	audio_stop();
+	// The podcast state database also lives on the card. Close it after playback
+	// has saved its final position, but before unmounting the card.
+	podcaststate_set_root(NULL);
 	library_close();
 	audiobookdb_close();
 	logging_suspend_for_usb();
@@ -737,6 +741,7 @@ static void storage_export(void) {
 	}
 	if (dac_owns_usb) {
 		fprintf(stderr, "usb: DAC mode took the controller; export abandoned\n");
+		podcaststate_set_root(mount_still_up() ? sd_mount : NULL);
 		storage_active = false; // the supervisor is wanted again
 		return;
 	}
@@ -849,6 +854,7 @@ static void storage_restore(void) {
 	library_open(db_path);
 	snprintf(db_path, sizeof(db_path), "%s/.local/audiobooks.db", sd_mount);
 	audiobookdb_open(db_path);
+	podcaststate_set_root(mount_still_up() ? sd_mount : NULL);
 	logging_resume_after_usb();
 	btlog_card_attach(sd_mount);
 
