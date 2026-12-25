@@ -17,6 +17,7 @@
 #include "src/gui/streaming/podcastpage.h"
 #include "src/gui/wireless/dlna.h"
 #include "src/gui/wireless/sonixlink.h"
+#include "src/gui/wireless/sonixweb.h"
 #include "src/gui/wireless/wifitransfer.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
@@ -49,6 +50,7 @@
 #include "src/system/streaming/radio.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/remote/sonixlink.h"
+#include "src/system/remote/sonixweb.h"
 #include "src/system/net/wifi.h"
 
 #define PANEL_ANIM_MS 180
@@ -91,6 +93,7 @@ static lv_obj_t *fade_btn, *gain_btn;
 static lv_obj_t *airplay_btn;
 static lv_obj_t *lineout_btn;
 static lv_obj_t *sonixlink_btn;
+static lv_obj_t *sonixweb_btn;
 static lv_obj_t *peq_btn;
 static lv_obj_t *dlna_btn;
 static lv_obj_t *sleep_music_btn;
@@ -132,6 +135,7 @@ static const char *const button_key[QP_BTN_COUNT] = {
 	[QP_BTN_SLEEP_PODCAST] = "sleep_podcast",
 	[QP_BTN_WIFI_TRANSFER] = "wifi_transfer",
 	[QP_BTN_GAPLESS] = "gapless",
+	[QP_BTN_SONIXWEB] = "sonixweb",
 };
 
 static const char *const button_tag[QP_BTN_COUNT] = {
@@ -151,6 +155,7 @@ static const char *const button_tag[QP_BTN_COUNT] = {
 	[QP_BTN_SLEEP_PODCAST] = "quickpanel_sleep_podcast",
 	[QP_BTN_WIFI_TRANSFER] = "wifitransfer_title",
 	[QP_BTN_GAPLESS] = "musicsettings_gapless_playback",
+	[QP_BTN_SONIXWEB] = "SonixWeb",
 };
 
 static uint8_t slots[QP_SLOT_COUNT];  // the grid, QP_BTN_NONE where it is empty
@@ -1160,6 +1165,8 @@ static lv_obj_t *button_widget(quickpanel_button_t which) {
 		return lineout_btn;
 	case QP_BTN_SONIXLINK:
 		return sonixlink_btn;
+	case QP_BTN_SONIXWEB:
+		return sonixweb_btn;
 	case QP_BTN_PEQ:
 		return peq_btn;
 	case QP_BTN_DLNA:
@@ -1374,6 +1381,8 @@ const lv_image_dsc_t *quickpanel_button_icon(quickpanel_button_t button) {
 		return &icon_lineout;
 	case QP_BTN_SONIXLINK:
 		return &icon_sonixlink_quick;
+	case QP_BTN_SONIXWEB:
+		return &icon_sonixweb_quick;
 	case QP_BTN_PEQ:
 		return &icon_peq_quick;
 	case QP_BTN_DLNA:
@@ -1469,6 +1478,7 @@ static void refresh_audio_buttons(void) {
 	circle_button_set_on(fade_btn, musicsettings_fade_enabled());
 	circle_button_set_on(airplay_btn, airplay_get_enabled());
 	circle_button_set_on(sonixlink_btn, sonixlink_get_enabled());
+	circle_button_set_on(sonixweb_btn, sonixweb_get_enabled());
 	circle_button_set_on(dlna_btn, dlna_get_enabled());
 	circle_button_set_on(peq_btn, peq_get_enabled());
 	circle_button_set_on(sleep_music_btn, sleep_timer_armed(SLEEPTIMER_MUSIC));
@@ -1696,6 +1706,20 @@ static void fade_clicked_cb(lv_event_t *e) {
 // a hold opens its page, which is where the address and the port are. And the
 // same gate as AirPlay beside it -- a server with no network to listen on is a
 // lit circle that means nothing.
+static void sonixweb_clicked_cb(lv_event_t *e) {
+	(void)e;
+	if (long_press_consumed) {
+		long_press_consumed = false;
+		return;
+	}
+	bool want = !sonixweb_get_enabled();
+	if (want && network_needed("Connect to Wi-Fi to use SonixWeb")) {
+		return;
+	}
+	sonixweb_set_enabled(want);
+	toggled();
+}
+
 static void sonixlink_clicked_cb(lv_event_t *e) {
 	(void)e;
 	if (long_press_consumed) {
@@ -2102,6 +2126,10 @@ void quickpanel_init(gui_config_t *cfg) {
 	sonixlink_btn = make_circle_button(row, &icon_sonixlink_quick);
 	lv_obj_add_event_cb(sonixlink_btn, sonixlink_clicked_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_add_event_cb(sonixlink_btn, open_page_cb, LV_EVENT_LONG_PRESSED, sonixlink_screen);
+
+	sonixweb_btn = make_circle_button(row, &icon_sonixweb_quick);
+	lv_obj_add_event_cb(sonixweb_btn, sonixweb_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(sonixweb_btn, open_page_cb, LV_EVENT_LONG_PRESSED, sonixweb_screen);
 
 	peq_btn = make_circle_button(row, &icon_peq_quick);
 	lv_obj_add_event_cb(peq_btn, peq_clicked_cb, LV_EVENT_CLICKED, NULL);
