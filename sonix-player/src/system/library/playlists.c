@@ -106,6 +106,91 @@ static bool file_for(const char *name, char *out, size_t out_size) {
 	return snprintf(out, out_size, "%s/%s.m3u", dir_path, name) < (int)out_size;
 }
 
+// M3U extended-tag field encoding: percent-encode chars that would break
+// `;key=value` parsing or lines.
+static void tag_encode(const char *in, char *out, size_t out_size) {
+	static const char hex[] = "0123456789ABCDEF";
+	size_t o = 0;
+	if (!out_size) return;
+	if (!in) in = "";
+	for (size_t i = 0; in[i] && o + 1 < out_size; i++) {
+		unsigned char c = (unsigned char)in[i];
+		if (c == '%' || c == ';' || c == '\n' || c == '\r' || c == ',') {
+			if (o + 4 >= out_size) break;
+			out[o++] = '%';
+			out[o++] = hex[(c >> 4) & 0xF];
+			out[o++] = hex[c & 0xF];
+		} else {
+			out[o++] = (char)c;
+		}
+	}
+	out[o] = '\0';
+}
+
+static int hex_val(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+	if (c >= 'A' && c <= 'F') return 10 + c - 'A';
+	return -1;
+}
+
+static void tag_decode(const char *in, char *out, size_t out_size) {
+	size_t o = 0;
+	if (!out_size) return;
+	if (!in) in = "";
+	for (size_t i = 0; in[i] && o + 1 < out_size; i++) {
+		if (in[i] == '%' && in[i + 1] && in[i + 2]) {
+			int h1 = hex_val(in[i + 1]), h2 = hex_val(in[i + 2]);
+			if (h1 >= 0 && h2 >= 0) {
+				out[o++] = (char)((h1 << 4) | h2);
+				i += 2;
+				continue;
+			}
+		}
+		out[o++] = in[i];
+	}
+	out[o] = '\0';
+}
+
+static bool tag_get(const char *line, const char *key, char *out, size_t out_size) {
+	if (out && out_size) out[0] = '\0';
+	if (!line || !key) return false;
+	char needle[80];
+	snprintf(needle, sizeof(needle), ";%s=", key);
+	const char *p = strstr(line, needle);
+	if (!p) return false;
+	const char *v = strchr(p, '=');
+	if (!v) return false;
+	v++;
+	const char *end = strchr(v, ';');
+	size_t len = end ? (size_t)(end - v) : strlen(v);
+	char tmp[1200];
+	if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+	memcpy(tmp, v, len);
+	tmp[len] = '\0';
+	tag_decode(tmp, out, out_size);
+	return true;
+}
+
+static bool parse_sonix_podcast_tag(const char *line, library_playlist_row_t *row) {
+	if (!line || strncmp(line, "#SONIX-PODCAST;", 15) != 0) return false;
+	memset(row, 0, sizeof(*row));
+	row->entry_kind = (uint8_t)LIBRARY_PLAYLIST_ENTRY_PODCAST;
+	row->seconds = -1;
+	char buf[1200];
+	if (tag_get(line, "feed_id", buf, sizeof(buf)) && buf[0]) row->feed_id = strtoll(buf, NULL, 10);
+	if (tag_get(line, "episode_id", buf, sizeof(buf)) && buf[0]) row->episode_id = strtoll(buf, NULL, 10);
+	if (tag_get(line, "feed_url", row->feed_url, sizeof(row->feed_url))) {}
+	if (tag_get(line, "guid", row->guid, sizeof(row->guid))) {}
+	if (tag_get(line, "image", row->image, sizeof(row->image))) {}
+	if (tag_get(line, "enclosure", row->enclosure, sizeof(row->enclosure))) {}
+	if (tag_get(line, "feed_title", row->feed_title, sizeof(row->feed_title))) {}
+	if (tag_get(line, "title", row->title, sizeof(row->title))) {}
+	if (tag_get(line, "artist", row->artist, sizeof(row->artist))) {}
+	if (tag_get(line, "path", row->path, sizeof(row->path))) {}
+	return true;
+}
+
 // ---------------------------------------------------------------------------
 // the marker
 // ---------------------------------------------------------------------------
@@ -242,14 +327,14 @@ static void migrate_folder_once(void) {
 	}
 }
 
-int playlists_for_each(playlists_name_cb_t cb, void *user) {
+int playlists_for_each_kind(library_playlist_kind_t kind, playlists_name_cb_t cb, void *user) {
 	if (!cb) {
 		return 0;
 	}
 	migrate_folder_once();
 
 	char **names = NULL;
-	int count = library_playlist_names(&names);
+	int count = library_playlist_names_by_kind(kind, &names);
 
 	int delivered = 0;
 	for (int i = 0; i < count; i++) {
@@ -262,17 +347,35 @@ int playlists_for_each(playlists_name_cb_t cb, void *user) {
 	return delivered;
 }
 
+int playlists_for_each(playlists_name_cb_t cb, void *user) {
+	// Music callers must not see podcast playlists.
+	return playlists_for_each_kind(LIBRARY_PLAYLIST_KIND_MUSIC, cb, user);
+}
+
 bool playlists_exists(const char *name) { return name_is_usable(name) && library_playlist_exists(name); }
+
+library_playlist_kind_t playlists_kind(const char *name) {
+	library_playlist_kind_t kind = LIBRARY_PLAYLIST_KIND_MUSIC;
+	if (!name_is_usable(name)) {
+		return kind;
+	}
+	library_playlist_get_kind(name, &kind);
+	return kind;
+}
 
 // ---------------------------------------------------------------------------
 // writing
 // ---------------------------------------------------------------------------
 
 bool playlists_create(const char *name) {
+	return playlists_create_kind(name, LIBRARY_PLAYLIST_KIND_MUSIC);
+}
+
+bool playlists_create_kind(const char *name, library_playlist_kind_t kind) {
 	if (!name_is_usable(name)) {
 		return false;
 	}
-	return library_playlist_create(name);
+	return library_playlist_create_kind(name, kind);
 }
 
 void playlists_track_names(const char *track_path, char *title, size_t title_size, char *artist,
@@ -307,7 +410,10 @@ bool playlists_add_track(const char *name, const char *track_path) {
 
 	// Title and artist are written down with the entry, so that drawing the
 	// playlist later is a read of one table and nothing else.
-	library_playlist_row_t row = {{0}, {0}, {0}, -1, true};
+	library_playlist_row_t row;
+	memset(&row, 0, sizeof(row));
+	row.seconds = -1;
+	row.present = true;
 	copy_capped(row.path, sizeof(row.path), track_path);
 	playlists_track_names(track_path, row.title, sizeof(row.title), row.artist, sizeof(row.artist));
 
@@ -315,6 +421,48 @@ bool playlists_add_track(const char *name, const char *track_path) {
 	// takes for "unknown"; every player, the stock one included, accepts it.
 	row.seconds = decode_file_seconds(track_path);
 
+	return library_playlist_append(name, &row);
+}
+
+static bool entry_is_present(const char *path);
+
+bool playlists_add_podcast_episode(const char *name, const podcast_episode_t *ep,
+								   const char *feed_title, const char *feed_url,
+								   const char *feed_image, const char *local_path) {
+	if (!name_is_usable(name) || !ep) {
+		return false;
+	}
+
+	library_playlist_row_t row;
+	memset(&row, 0, sizeof(row));
+	row.entry_kind = (uint8_t)LIBRARY_PLAYLIST_ENTRY_PODCAST;
+	row.feed_id = ep->feed_id;
+	row.episode_id = ep->id;
+	row.seconds = ep->duration_secs > 0 ? ep->duration_secs : -1;
+	copy_capped(row.title, sizeof(row.title), ep->title[0] ? ep->title : "Episode");
+	copy_capped(row.artist, sizeof(row.artist),
+				(feed_title && feed_title[0]) ? feed_title : (ep->feed_title[0] ? ep->feed_title : ""));
+	copy_capped(row.enclosure, sizeof(row.enclosure), ep->enclosure);
+	copy_capped(row.feed_title, sizeof(row.feed_title),
+				(feed_title && feed_title[0]) ? feed_title : ep->feed_title);
+	copy_capped(row.image, sizeof(row.image), (feed_image && feed_image[0]) ? feed_image : ep->image);
+	copy_capped(row.feed_url, sizeof(row.feed_url), feed_url ? feed_url : "");
+	if (local_path && local_path[0]) {
+		copy_capped(row.path, sizeof(row.path), local_path);
+		row.present = entry_is_present(local_path);
+		if (!row.present) {
+			row.present = (access(local_path, F_OK) == 0);
+		}
+	} else {
+		row.path[0] = '\0';
+		row.present = false;
+	}
+
+	if (!library_playlist_exists(name)) {
+		if (!library_playlist_create_kind(name, LIBRARY_PLAYLIST_KIND_PODCAST)) {
+			return false;
+		}
+	}
 	return library_playlist_append(name, &row);
 }
 
@@ -677,7 +825,7 @@ int playlists_load(const char *name, char ***paths_out, char ***titles_out, char
 			break;
 		}
 		for (int i = 0; i < got && count < capacity; i++) {
-			if (!page[i].present) {
+			if (!page[i].present && page[i].entry_kind != LIBRARY_PLAYLIST_ENTRY_PODCAST) {
 				continue;
 			}
 			paths[count] = strdup(page[i].path);
@@ -870,6 +1018,8 @@ typedef struct {
 	long seconds; // and its duration, -1 for the M3U "unknown"
 	bool found;
 	bool by_name; // found by file name in the index rather than at its path
+	bool podcast;
+	library_playlist_row_t podcast_row;
 } import_entry_t;
 
 typedef struct {
@@ -919,7 +1069,8 @@ static bool import_name(const char *stem, char *name_out, size_t name_size) {
 	return false;
 }
 
-bool playlists_import(const char *source_path, bool overwrite, playlists_import_result_t *out) {
+bool playlists_import_kind(const char *source_path, bool overwrite, library_playlist_kind_t target_kind,
+						   playlists_import_result_t *out) {
 	if (!source_path || !source_path[0] || !out) {
 		return false;
 	}
@@ -936,6 +1087,7 @@ bool playlists_import(const char *source_path, bool overwrite, playlists_import_
 		return false;
 	}
 	int count = 0;
+	bool saw_podcast = false;
 
 	// Relative entries are read against the folder the file is in.
 	char source_dir[512];
@@ -951,46 +1103,120 @@ bool playlists_import(const char *source_path, bool overwrite, playlists_import_
 	char line[1024];
 	char pending_title[512] = {0};
 	long pending_seconds = -1;
+	library_playlist_row_t pending_podcast;
+	bool have_pending_podcast = false;
+	memset(&pending_podcast, 0, sizeof(pending_podcast));
 
 	while (count < IMPORT_MAX_ENTRIES && read_line(f, line, sizeof(line))) {
 		char *text = line_body(line);
-		if (!text[0] || is_marker_line(text)) {
+		if (!text[0]) {
+			continue;
+		}
+		if (is_marker_line(text)) {
 			continue;
 		}
 		if (text[0] == '#') {
+			if (strncmp(text, "#SONIX-PODCAST;", 15) == 0) {
+				have_pending_podcast = parse_sonix_podcast_tag(text, &pending_podcast);
+				if (have_pending_podcast) {
+					saw_podcast = true;
+				}
+				continue;
+			}
 			if (strncmp(text, "#EXTINF:", 8) == 0) {
 				pending_seconds = strtol(text + 8, NULL, 10);
 				const char *comma = strchr(text + 8, ',');
 				snprintf(pending_title, sizeof(pending_title), "%s", comma ? comma + 1 : "");
+				/* if podcast tag gave us a title, keep EXTINF as fallback only */
 			}
 			continue;
 		}
 
 		char resolved[1024];
-		resolve_entry(text, source_dir, resolved, sizeof(resolved));
-		bool found = entry_is_present(resolved);
-
-		// A list copied into the Playlist folder often keeps paths written from
-		// the card's root ("Music/..."); one more look there before the entry
-		// goes to the by-name search, which cannot tell two 01.flac apart.
-		if (!found && text[0] != '/' && text[0] != '\\' && card_root[0] && strcmp(source_dir, card_root) != 0 &&
-			!(text[1] == ':' && (text[2] == '\\' || text[2] == '/'))) {
-			char from_root[1024];
-			resolve_entry(text, card_root, from_root, sizeof(from_root));
-			if (entry_is_present(from_root)) {
-				copy_capped(resolved, sizeof(resolved), from_root);
-				found = true;
-			}
+		resolved[0] = '\0';
+		bool is_url = (strncasecmp(text, "http://", 7) == 0 || strncasecmp(text, "https://", 8) == 0);
+		if (is_url) {
+			copy_capped(resolved, sizeof(resolved), text);
+		} else {
+			resolve_entry(text, source_dir, resolved, sizeof(resolved));
 		}
 
 		import_entry_t *entry = &entries[count];
-		entry->path = strdup(resolved);
-		entry->found = found;
-		entry->title = pending_title[0] ? strdup(pending_title) : NULL;
+		memset(entry, 0, sizeof(*entry));
 		entry->seconds = pending_seconds;
+		entry->title = pending_title[0] ? strdup(pending_title) : NULL;
+
+		if (have_pending_podcast) {
+			entry->podcast = true;
+			entry->podcast_row = pending_podcast;
+			if (entry->podcast_row.seconds < 0) {
+				entry->podcast_row.seconds = pending_seconds;
+			}
+			if (!entry->podcast_row.title[0] && pending_title[0]) {
+				copy_capped(entry->podcast_row.title, sizeof(entry->podcast_row.title), pending_title);
+			}
+			/* pick local path: tag path if local, else resolved if local non-url, else empty */
+			const char *local = NULL;
+			if (entry->podcast_row.path[0] && strncasecmp(entry->podcast_row.path, "http://", 7) != 0 &&
+				strncasecmp(entry->podcast_row.path, "https://", 8) != 0) {
+				/* may be absolute or relative path */
+				if (entry->podcast_row.path[0] == '/' || entry->podcast_row.path[0] == '\\') {
+					local = entry->podcast_row.path;
+				} else if (entry->podcast_row.path[0]) {
+					/* keep as-is; resolve against source dir */
+					char rp[1024];
+					resolve_entry(entry->podcast_row.path, source_dir, rp, sizeof(rp));
+					copy_capped(entry->podcast_row.path, sizeof(entry->podcast_row.path), rp);
+					local = entry->podcast_row.path;
+				}
+			}
+			if (!local && !is_url && resolved[0]) {
+				copy_capped(entry->podcast_row.path, sizeof(entry->podcast_row.path), resolved);
+				local = entry->podcast_row.path;
+			}
+			if (is_url && !entry->podcast_row.enclosure[0]) {
+				copy_capped(entry->podcast_row.enclosure, sizeof(entry->podcast_row.enclosure), resolved);
+			}
+			if (local && local[0] && access(local, F_OK) == 0) {
+				entry->podcast_row.present = true;
+				entry->path = strdup(local);
+			} else {
+				entry->podcast_row.present = false;
+				const char *fallback = entry->podcast_row.path[0] ? entry->podcast_row.path : "";
+				/* Never store a remote URL in local path; enclosure carries it. */
+				if (fallback[0] && strncmp(fallback, "http://", 7) != 0 && strncmp(fallback, "https://", 8) != 0) {
+					entry->path = strdup(fallback);
+				} else {
+					entry->path = strdup("");
+				}
+			}
+			entry->found = true; /* podcast entries are not blocked by missing local file */
+		} else {
+			bool found = entry_is_present(resolved);
+
+			// A list copied into the Playlist folder often keeps paths written from
+			// the card's root ("Music/..."); one more look there before the entry
+			// goes to the by-name search, which cannot tell two 01.flac apart.
+			if (!found && text[0] != '/' && text[0] != '\\' && card_root[0] && strcmp(source_dir, card_root) != 0 &&
+				!(text[1] == ':' && (text[2] == '\\' || text[2] == '/'))) {
+				char from_root[1024];
+				resolve_entry(text, card_root, from_root, sizeof(from_root));
+				if (entry_is_present(from_root)) {
+					copy_capped(resolved, sizeof(resolved), from_root);
+					found = true;
+				}
+			}
+			entry->path = strdup(resolved);
+			entry->found = found;
+		}
+
 		pending_title[0] = '\0';
 		pending_seconds = -1;
+		have_pending_podcast = false;
+		memset(&pending_podcast, 0, sizeof(pending_podcast));
+
 		if (!entry->path) {
+			free(entry->title);
 			break;
 		}
 		count++;
@@ -1009,7 +1235,7 @@ bool playlists_import(const char *source_path, bool overwrite, playlists_import_
 	if (names && hits) {
 		int wanted = 0;
 		for (int i = 0; i < count; i++) {
-			if (entries[i].found) {
+			if (entries[i].found || entries[i].podcast) {
 				continue;
 			}
 			const char *slash = strrchr(entries[i].path, '/');
@@ -1020,7 +1246,7 @@ bool playlists_import(const char *source_path, bool overwrite, playlists_import_
 			match_ctx_t ctx = {hits, count};
 			library_match_basenames(names, count, import_match_cb, &ctx);
 			for (int i = 0; i < count; i++) {
-				if (!hits[i]) {
+				if (!hits[i] || entries[i].podcast) {
 					continue;
 				}
 				// The index describes the card as it was scanned; the file can
@@ -1086,20 +1312,13 @@ bool playlists_import(const char *source_path, bool overwrite, playlists_import_
 		return false;
 	}
 
-	// The name each row will show, worked out once and written down: the index
-	// first, then the track's own tags, and the source's #EXTINF text only when
-	// neither answers -- that text is one string, "Artist - Title", and this
-	// player wants the two apart. The tag reading is what name_entry() bounds,
-	// which matters here: a list of hundreds the index has never seen would
-	// otherwise be hundreds of files opened off the card.
-	//
-	// Straight into the playlist, a row at a time. Held in an array first, a
-	// five-thousand-entry import would be nine megabytes of fixed-width rows.
+	library_playlist_kind_t final_kind = saw_podcast ? LIBRARY_PLAYLIST_KIND_PODCAST : target_kind;
 	library_playlist_writer_t *writer = library_playlist_write_begin(name);
 	if (!writer) {
 		import_entries_free(entries, count);
 		return false;
 	}
+	library_playlist_set_kind(name, final_kind);
 
 	uint32_t tags_started_ms = 0;
 	bool tags_budget_spent = false;
@@ -1112,11 +1331,26 @@ bool playlists_import(const char *source_path, bool overwrite, playlists_import_
 		}
 		library_playlist_row_t row;
 		memset(&row, 0, sizeof(row));
-		copy_capped(row.path, sizeof(row.path), entries[i].path);
-		row.seconds = entries[i].seconds;
-		row.present = true; // only the entries found on the card are written
-		name_entry(entries[i].path, entries[i].title, row.title, sizeof(row.title), row.artist, sizeof(row.artist),
-				   &tags_started_ms, &tags_budget_spent);
+		if (entries[i].podcast) {
+			row = entries[i].podcast_row;
+			if (row.path[0] == '\0' && entries[i].path && entries[i].path[0]) {
+				copy_capped(row.path, sizeof(row.path), entries[i].path);
+			}
+			if (row.seconds < 0) row.seconds = entries[i].seconds;
+			if (!row.title[0] && entries[i].title) {
+				copy_capped(row.title, sizeof(row.title), entries[i].title);
+			}
+			if (!row.title[0]) {
+				copy_capped(row.title, sizeof(row.title), row.enclosure[0] ? row.enclosure : "Episode");
+			}
+			row.entry_kind = (uint8_t)LIBRARY_PLAYLIST_ENTRY_PODCAST;
+		} else {
+			copy_capped(row.path, sizeof(row.path), entries[i].path);
+			row.seconds = entries[i].seconds;
+			row.present = true; // only the entries found on the card are written
+			name_entry(entries[i].path, entries[i].title, row.title, sizeof(row.title), row.artist, sizeof(row.artist),
+					   &tags_started_ms, &tags_budget_spent);
+		}
 		ok = library_playlist_write_row(writer, &row);
 		if (ok) {
 			written++;
@@ -1141,6 +1375,10 @@ bool playlists_import(const char *source_path, bool overwrite, playlists_import_
 
 	copy_capped(out->name, sizeof(out->name), name);
 	return true;
+}
+
+bool playlists_import(const char *source_path, bool overwrite, playlists_import_result_t *out) {
+	return playlists_import_kind(source_path, overwrite, LIBRARY_PLAYLIST_KIND_MUSIC, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,12 +1423,29 @@ bool playlists_backup(const char *name, char *path_out, size_t path_size) {
 			// Every entry, including the ones whose file is missing: a backup
 			// is what the playlist holds, and a track that is off the card
 			// today may be back on it tomorrow.
+			if (page[i].entry_kind == (uint8_t)LIBRARY_PLAYLIST_ENTRY_PODCAST) {
+				char e_title[1100], e_artist[600], e_feed_title[600], e_feed_url[1100], e_image[1100];
+				char e_enclosure[2100], e_guid[600], e_path[2100];
+				tag_encode(page[i].title, e_title, sizeof(e_title));
+				tag_encode(page[i].artist, e_artist, sizeof(e_artist));
+				tag_encode(page[i].feed_title, e_feed_title, sizeof(e_feed_title));
+				tag_encode(page[i].feed_url, e_feed_url, sizeof(e_feed_url));
+				tag_encode(page[i].image, e_image, sizeof(e_image));
+				tag_encode(page[i].enclosure, e_enclosure, sizeof(e_enclosure));
+				tag_encode(page[i].guid, e_guid, sizeof(e_guid));
+				tag_encode(page[i].path, e_path, sizeof(e_path));
+				fprintf(w,
+						"#SONIX-PODCAST;entry_kind=1;feed_id=%lld;episode_id=%lld;feed_url=%s;guid=%s;image=%s;enclosure=%s;feed_title=%s;title=%s;artist=%s;path=%s\n",
+						page[i].feed_id, page[i].episode_id, e_feed_url, e_guid, e_image, e_enclosure, e_feed_title,
+						e_title, e_artist, e_path);
+			}
 			if (page[i].artist[0]) {
 				fprintf(w, "#EXTINF:%ld,%s - %s\n", page[i].seconds, page[i].artist, page[i].title);
 			} else {
 				fprintf(w, "#EXTINF:%ld,%s\n", page[i].seconds, page[i].title);
 			}
-			fprintf(w, "%s\n", page[i].path);
+			const char *line = page[i].path[0] ? page[i].path : page[i].enclosure;
+			fprintf(w, "%s\n", line ? line : "");
 		}
 		if (got < PLAYLIST_PAGE) {
 			break;

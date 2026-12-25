@@ -29,7 +29,9 @@
 #include "src/system/core/lang.h"
 #include "src/gui/streaming/podcastcard.h"
 #include "src/gui/streaming/podcastpage.h"
+#include "src/system/streaming/podcast.h"
 #include "src/system/streaming/podcastcache.h"
+#include "src/system/streaming/podcaststate.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/library/library.h"
@@ -1719,6 +1721,95 @@ static void add_to_playlist_cb(void *user) {
 	if (!state.current_file[0]) {
 		return;
 	}
+
+	bool is_podcast = podcastcache_is_episode(state.current_file);
+	podcaststate_t st = {0};
+	bool have_state = podcaststate_get(state.current_file, &st);
+	if (!is_podcast && have_state && (st.episode_id > 0 || st.feed_id > 0)) {
+		is_podcast = true;
+	}
+	if (is_podcast) {
+		podcast_episode_t ep;
+		memset(&ep, 0, sizeof(ep));
+
+		podcaststate_t st;
+		bool have = podcaststate_get(state.current_file, &st);
+		if (!have) {
+			long long eid = podcastcache_episode_id(state.current_file);
+			if (eid > 0) {
+				have = podcaststate_get_episode(eid, &st);
+			}
+		}
+		if (have) {
+			ep.id = st.episode_id;
+			ep.feed_id = st.feed_id;
+			snprintf(ep.title, sizeof(ep.title), "%s", st.title);
+			snprintf(ep.feed_title, sizeof(ep.feed_title), "%s", st.show);
+			snprintf(ep.image, sizeof(ep.image), "%s", st.image);
+		}
+
+		char buf[PODCAST_URL_MAX];
+		if (ep.id <= 0) {
+			ep.id = podcastcache_episode_id(state.current_file);
+		}
+		if (ep.feed_id <= 0) {
+			long long fid = 0;
+			if (podcastcache_feed_id(state.current_file, &fid)) {
+				ep.feed_id = fid;
+			}
+		}
+		if (ep.title[0] == '\0') {
+			podcastcache_tag(state.current_file, "title", ep.title, sizeof(ep.title));
+		}
+		if (ep.feed_title[0] == '\0') {
+			podcastcache_tag(state.current_file, "feed_title", ep.feed_title, sizeof(ep.feed_title));
+		}
+		if (ep.feed_title[0] == '\0') {
+			podcastcache_tag(state.current_file, "show", ep.feed_title, sizeof(ep.feed_title));
+		}
+		if (ep.image[0] == '\0') {
+			podcastcache_tag(state.current_file, "image", ep.image, sizeof(ep.image));
+		}
+		if (podcastcache_tag(state.current_file, "enclosure", buf, sizeof(buf))) {
+			snprintf(ep.enclosure, sizeof(ep.enclosure), "%s", buf);
+		}
+		if (podcastcache_tag(state.current_file, "mime", ep.mime, sizeof(ep.mime))) {
+			/* mime read directly */
+		}
+		if (podcastcache_tag(state.current_file, "published", buf, sizeof(buf))) {
+			ep.published = (long)strtol(buf, NULL, 10);
+		}
+		if (podcastcache_tag(state.current_file, "duration_secs", buf, sizeof(buf))) {
+			ep.duration_secs = (int)strtol(buf, NULL, 10);
+		}
+		if (ep.title[0] == '\0') {
+			snprintf(ep.title, sizeof(ep.title), "%.*s", (int)sizeof(ep.title) - 1, state.metadata.title);
+		}
+		if (ep.feed_title[0] == '\0') {
+			snprintf(ep.feed_title, sizeof(ep.feed_title), "%.*s", (int)sizeof(ep.feed_title) - 1, state.metadata.album);
+		}
+
+		/* D3/D7: require podcast metadata; never silently add to music-scope playlist.
+		 * A local podcast file is still a podcast entry even when state/sidecar
+		 * metadata is missing (keep podcast scope, don't fall back to music). */
+		if (ep.id <= 0 && ep.feed_id <= 0 && ep.enclosure[0] == '\0' && state.current_file[0] == '\0') {
+			toast_error(tr("playlist_cannot_add_the_track"));
+			return;
+		}
+
+		char feed_title[256] = "";
+		char feed_url[1024] = "";
+		char feed_image[1024] = "";
+		snprintf(feed_title, sizeof(feed_title), "%s", ep.feed_title);
+		snprintf(feed_image, sizeof(feed_image), "%s", ep.image);
+		podcastcache_tag(state.current_file, "feed_url", feed_url, sizeof(feed_url));
+
+		player_sheet_close(false);
+		playlistpage_add_podcast_episode(&ep, feed_title, feed_url, feed_image, state.current_file);
+		switcher_set_player_return(playlistpage_screen);
+		return;
+	}
+
 	player_sheet_close(false);
 	playlistpage_add_track(state.current_file);
 	switcher_set_player_return(playlistpage_screen);

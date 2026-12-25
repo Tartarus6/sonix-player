@@ -42,7 +42,7 @@ static void open_most_played(void) {
 	medialist_open(tr("music_most_played"), LIBRARY_LIST_MOST_PLAYED, LIBRARY_FILTER_NONE, NULL);
 }
 static void open_browse(void) { switch_screen(browser_screen); }
-static void open_playlists(void) { playlistpage_open(); }
+static void open_playlists(void) { playlistpage_open_scope(PLAYLISTPAGE_SCOPE_MUSIC); }
 
 static lv_obj_t *tile_grid;
 static gui_config_t *grid_cfg;

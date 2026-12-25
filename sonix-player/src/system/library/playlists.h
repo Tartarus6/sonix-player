@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "src/system/library/library.h"
+#include "src/system/streaming/podcast.h"
+
 // User playlists.
 //
 // A playlist is a table in the music index, named "M3U_" followed by the
@@ -40,16 +43,26 @@ const char *playlists_dir(void);
 // what moves the old .m3u files into the index.
 typedef bool (*playlists_name_cb_t)(const char *name, void *user);
 int playlists_for_each(playlists_name_cb_t cb, void *user);
+int playlists_for_each_kind(library_playlist_kind_t kind, playlists_name_cb_t cb, void *user);
 
 // True if a playlist by that name already exists.
 bool playlists_exists(const char *name);
 
 // Creates an empty playlist. Fails if the name is unusable or it exists.
 bool playlists_create(const char *name);
+bool playlists_create_kind(const char *name, library_playlist_kind_t kind);
 
 // Appends a track, creating the playlist if it is not there yet. Duration and
 // display name come from the file's tags, like the stock player's entries.
 bool playlists_add_track(const char *name, const char *track_path);
+
+// Appends a podcast episode entry (entry_kind=PODCAST). local_path may be NULL/empty
+// when the episode is not downloaded; present is set when local_path is readable.
+bool playlists_add_podcast_episode(const char *name, const podcast_episode_t *ep,
+                                   const char *feed_title, const char *feed_url,
+                                   const char *feed_image, const char *local_path);
+
+library_playlist_kind_t playlists_kind(const char *name);
 
 // The name and artist a track is listed under: the index's, else the file's
 // tags, else the file name for the title. The artist may come back empty, the
@@ -161,5 +174,7 @@ typedef struct {
 // takes its place once it is complete, so a failed import leaves the old one
 // as it was.
 bool playlists_import(const char *source_path, bool overwrite, playlists_import_result_t *out);
+bool playlists_import_kind(const char *source_path, bool overwrite, library_playlist_kind_t target_kind,
+						   playlists_import_result_t *out);
 
 #endif // PLAYLISTS_H

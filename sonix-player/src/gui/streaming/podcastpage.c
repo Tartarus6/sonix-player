@@ -20,6 +20,7 @@
 #include "src/gui/nowplaying/coverloader.h"
 #include "src/gui/streaming/podcastcard.h"
 #include "src/gui/streaming/podcastopml.h"
+#include "src/gui/library/playlistpage.h"
 #include "src/gui/streaming/qobuzart.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/spinner.h"
@@ -100,15 +101,16 @@ static lv_obj_t *busy_label;
 static lv_obj_t *search_btn;
 static lv_obj_t *settings_btn;
 
-// The three tabs at the top -- the followed podcasts, the ones on the card and
-// the chart -- and the row that holds them. Shown only while one of the lists
-// they name is underneath: on search results they would not be telling the
-// truth, because what is on screen is none of them.
+// The tabs at the top -- followed podcasts, on-card, playlists and chart --
+// and the row that holds them. Shown only while one of the lists they name is
+// underneath: on search results they would not be telling the truth, because
+// what is on screen is none of them.
 static lv_obj_t *pill_row;
 static tabbar_t section_tabs;
 #define TAB_FOLLOWED 0
 #define TAB_CARD 1
-#define TAB_TRENDING 2
+#define TAB_PLAYLISTS 2
+#define TAB_TRENDING 3
 
 // Without a network, or without the keys, the line that says so above the
 // podcasts on the card -- which are all that can be listened to then.
@@ -163,6 +165,7 @@ typedef enum {
 	JOB_PLAY,	  // download an episode and start it
 	JOB_CARD,	  // the podcasts in the card's Podcast folder: drawn on the spot, never queued
 	JOB_RESUME,	  // an episode of the catalogue left halfway: its podcast's list, then play it
+	JOB_PLAYLISTS, // local podcast playlists (opens playlistpage in podcast scope)
 } job_kind_t;
 
 typedef struct {
@@ -1152,11 +1155,12 @@ static void fill_list(int from) {
 	}
 	window_update();
 
-	// The pills only on the three lists they name. The title says "Podcasts"
-	// there, because the lit pill already says which one is on screen;
-	// elsewhere it says what is on screen, which is the query or the podcast's
-	// name.
-	bool home_view = list_kind == JOB_FOLLOWED || list_kind == JOB_TRENDING || list_kind == JOB_CARD;
+	// The pills only on the home section lists they name. The title says
+	// "Podcasts" there, because the lit pill already says which one is on
+	// screen; elsewhere it says what is on screen, which is the query or the
+	// podcast's name.
+	bool home_view = list_kind == JOB_FOLLOWED || list_kind == JOB_TRENDING || list_kind == JOB_CARD ||
+					 list_kind == JOB_PLAYLISTS;
 	if (pill_row) {
 		if (home_view) {
 			lv_obj_set_hidden(pill_row, false);
@@ -2477,6 +2481,7 @@ static void pill_clicked_cb(lv_event_t *e);
 static void refresh_section_tabs(void) {
 	int active = list_kind == JOB_FOLLOWED ? TAB_FOLLOWED
 				 : list_kind == JOB_CARD   ? TAB_CARD
+				 : list_kind == JOB_PLAYLISTS ? TAB_PLAYLISTS
 				 : list_kind == JOB_TRENDING ? TAB_TRENDING
 											 : -1;
 	tabbar_set_active(&section_tabs, active);
@@ -2498,7 +2503,7 @@ static void paint_pill(lv_obj_t *btn, bool on) {
 // as well. From the edge: gear, magnifier.
 static void refresh_corner_buttons(void) {
 	bool home_view = list_kind == JOB_FOLLOWED || list_kind == JOB_TRENDING || list_kind == JOB_CARD ||
-					 list_kind == JOB_NONE;
+					 list_kind == JOB_PLAYLISTS || list_kind == JOB_NONE;
 	bool online = podcast_configured() && network_up();
 	bool search = online && home_view;
 	bool local = home_view || !online;
@@ -3063,6 +3068,7 @@ static void build_page(gui_config_t *cfg) {
 	tabbar_create(&section_tabs, pill_row);
 	tabbar_add(&section_tabs, "podcast_pill_followed", pill_clicked_cb, (void *)(intptr_t)JOB_FOLLOWED);
 	tabbar_add(&section_tabs, "podcast_pill_card", pill_clicked_cb, (void *)(intptr_t)JOB_CARD);
+	tabbar_add(&section_tabs, "podcast_pill_playlists", pill_clicked_cb, (void *)(intptr_t)JOB_PLAYLISTS);
 	tabbar_add(&section_tabs, "podcast_pill_trending", pill_clicked_cb, (void *)(intptr_t)JOB_TRENDING);
 
 	build_offline_banner(column, cfg);
@@ -3338,7 +3344,16 @@ static void pill_clicked_cb(lv_event_t *e) {
 	if (switcher_back_drag_active() || player_sheet_drag_active()) {
 		return;
 	}
-	run_home_view((job_kind_t)(intptr_t)lv_event_get_user_data(e));
+	job_kind_t kind = (job_kind_t)(intptr_t)lv_event_get_user_data(e);
+	if (kind == JOB_PLAYLISTS) {
+		// Local playlists live on the card: open the playlist browser in
+		// podcast scope and return here when it is closed.
+		list_kind = JOB_PLAYLISTS;
+		refresh_section_tabs();
+		playlistpage_open_scope(PLAYLISTPAGE_SCOPE_PODCAST);
+		return;
+	}
+	run_home_view(kind);
 }
 
 static void open_search_cb(lv_event_t *e) {

@@ -80,7 +80,7 @@ lv_obj_t *tabbar_add(tabbar_t *t, const char *text, lv_event_cb_t cb, void *user
 
 	lv_obj_t *label = lv_label_create(tab);
 	lv_label_set_text(label, tr(text));
-	lv_obj_set_style_text_font(label, &font_ui_20, 0);
+	lv_obj_set_style_text_font(label, &font_ui_18, 0);
 	lv_obj_center(label);
 
 	t->tabs[t->count] = tab;

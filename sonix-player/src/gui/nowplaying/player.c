@@ -4480,10 +4480,8 @@ static void more_btn_event_cb(lv_event_t *e) {
 		popover_show(lv_event_get_current_target(e), BOOK_ITEMS, (int)(sizeof(BOOK_ITEMS) / sizeof(BOOK_ITEMS[0])));
 		return;
 	}
-	// A podcast has no chapters: it has episodes, and the episodes are already
-	// the queue. The button goes straight there.
 	if (podcast_mode) {
-		trackmenu_open_queue();
+		trackmenu_open(lv_event_get_current_target(e));
 		return;
 	}
 	trackmenu_open(lv_event_get_current_target(e));

@@ -147,6 +147,10 @@ static const char *const SCHEMA[] = {
 	// tables of their own. One row, set once per card.
 	"CREATE TABLE IF NOT EXISTS PLAYLIST_MIGRATION(id INT PRIMARY KEY, done INT)",
 
+	// Local: scope metadata for playlists. Existing playlists without a row are
+	// treated as music; the name is the playlist's own name (no M3U_ prefix).
+	"CREATE TABLE IF NOT EXISTS playlist_meta(name TEXT PRIMARY KEY, kind INT NOT NULL DEFAULT 0)",
+
 	// Local: every folder the walk has read, with what it looked like then --
 	// its modification time, how many tracks and subfolders it holds, and a
 	// hash of their names (folder_sig_t). Detect changes only looks inside a
@@ -1337,6 +1341,71 @@ static long long history_newest = -1;
 
 // Opens the file and brings its schema up to date: everything library_open()
 // does before the index is shared with other threads.
+static void playlist_schema_migrate(void) {
+	// Existing playlists with no meta row are music by default.
+	exec("INSERT OR IGNORE INTO playlist_meta(name, kind)"
+	     " SELECT substr(name, 5), 0 FROM sqlite_master"
+	     " WHERE type='table' AND name LIKE 'M3U\\_%' ESCAPE '\\'");
+
+	static const struct {
+		const char *name;
+		const char *def;
+	} COLS[] = {
+		{"entry_kind", "INT NOT NULL DEFAULT 0"},
+		{"feed_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"episode_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"enclosure", "TEXT NOT NULL DEFAULT ''"},
+		{"feed_title", "TEXT NOT NULL DEFAULT ''"},
+		{"image", "TEXT NOT NULL DEFAULT ''"},
+		{"feed_url", "TEXT NOT NULL DEFAULT ''"},
+		{"guid", "TEXT NOT NULL DEFAULT ''"},
+	};
+
+	sqlite3_stmt *tables = NULL;
+	if (sqlite3_prepare_v2(db,
+						   "SELECT name FROM sqlite_master WHERE type='table'"
+						   " AND name LIKE 'M3U\\_%' ESCAPE '\\'",
+						   -1, &tables, NULL) != SQLITE_OK) {
+		return;
+	}
+	while (sqlite3_step(tables) == SQLITE_ROW) {
+		const char *table = (const char *)sqlite3_column_text(tables, 0);
+		if (!table || !table[0]) {
+			continue;
+		}
+		for (size_t i = 0; i < sizeof(COLS) / sizeof(COLS[0]); i++) {
+			sqlite3_stmt *chk = NULL;
+			bool has = false;
+			if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info(?) WHERE name=?", -1, &chk, NULL) == SQLITE_OK) {
+				sqlite3_bind_text(chk, 1, table, -1, SQLITE_TRANSIENT);
+				sqlite3_bind_text(chk, 2, COLS[i].name, -1, SQLITE_TRANSIENT);
+				has = sqlite3_step(chk) == SQLITE_ROW;
+			}
+			sqlite3_finalize(chk);
+			if (has) {
+				continue;
+			}
+
+			char quoted[512];
+			size_t at = 0;
+			quoted[at++] = '"';
+			for (const char *c = table; *c && at + 3 < sizeof(quoted); c++) {
+				if (*c == '"') {
+					quoted[at++] = '"';
+				}
+				quoted[at++] = *c;
+			}
+			quoted[at++] = '"';
+			quoted[at] = '\0';
+
+			char sql[640];
+			snprintf(sql, sizeof(sql), "ALTER TABLE %s ADD COLUMN %s %s", quoted, COLS[i].name, COLS[i].def);
+			exec_quiet(sql);
+		}
+	}
+	sqlite3_finalize(tables);
+}
+
 static bool db_open_file(const char *db_path) {
 	history_newest = -1; // a file opened afresh is read afresh
 
@@ -1398,6 +1467,8 @@ static bool db_open_file(const char *db_path) {
 		exec_quiet(SCHEMA_COLUMNS[i]);
 	}
 	index_steps(SCHEMA_INDEXES, sizeof(SCHEMA_INDEXES) / sizeof(SCHEMA_INDEXES[0]), "index");
+
+	playlist_schema_migrate();
 
 	album_groups_fill();
 	album_keys_fill();
@@ -1467,7 +1538,7 @@ static bool playlist_table(const char *name, char *out, size_t out_size);
 static const char *const KEPT_TABLES[] = {
 	"FAVOURITES",			"PLAYBACK_STATE",		"PLAYBACK_QUEUE", "PLAYBACK_QUEUE_STATE",
 	"PLAYBACK_QUEUE_QUERY", "PLAYBACK_QUEUE_ALBUM", "PLAYLIST_MIGRATION",   "PLAY_COUNTS",
-	"PLAY_HISTORY",
+	"PLAY_HISTORY",			"playlist_meta",
 };
 
 // Copies one table from the attached damaged file. A table the damage reaches
@@ -2622,10 +2693,10 @@ static bool playlist_table(const char *name, char *out, size_t out_size) {
 }
 
 // Which of a playlist's entries are shown, for a query that names the
-// playlist's table `p`: the tracks the library has, and the entries it does not
-// have that were on the card when they went in (`present`). The scans keep
-// `present` for the rest (playlists_follow_library).
-#define PLAYLIST_SHOWN "(p.present<>0 OR EXISTS(SELECT 1 FROM MEDIA_TABLE m WHERE m.path = p.path))"
+// playlist's table `p`: podcast entries, tracks the library has, and music
+// entries not in the library that were on the card when they went in
+// (`present`). The scans keep `present` for the rest (playlists_follow_library).
+#define PLAYLIST_SHOWN "(p.entry_kind=1 OR p.present<>0 OR EXISTS(SELECT 1 FROM MEDIA_TABLE m WHERE m.path = p.path))"
 
 // The title and artist a playlist row shows: the library's, which follow the
 // tags as they are now, and the ones written down with the entry for a track
@@ -7019,10 +7090,14 @@ static void next_mount_serial(void) {
 // what the user sees as the order of the list. `mount` is neither read nor
 // written; it stays so every playlist table has the one shape.
 static bool playlist_create_locked(const char *quoted) {
-	char sql[PLAYLIST_TABLE_MAX + 200];
+	char sql[PLAYLIST_TABLE_MAX + 512];
 	snprintf(sql, sizeof(sql),
 			 "CREATE TABLE IF NOT EXISTS %s(idx INTEGER PRIMARY KEY, path TEXT, title TEXT, artist TEXT,"
-			 " seconds INT, present INT, mount INT)",
+			 " seconds INT, present INT, mount INT,"
+			 " entry_kind INT NOT NULL DEFAULT 0, feed_id INTEGER NOT NULL DEFAULT 0,"
+			 " episode_id INTEGER NOT NULL DEFAULT 0, enclosure TEXT NOT NULL DEFAULT '',"
+			 " feed_title TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '',"
+			 " feed_url TEXT NOT NULL DEFAULT '', guid TEXT NOT NULL DEFAULT '')",
 			 quoted);
 	return exec(sql);
 }
@@ -7113,7 +7188,47 @@ void library_playlist_names_free(char **names, int count) {
 	free(names);
 }
 
+static void playlist_meta_set_locked(const char *name, library_playlist_kind_t kind) {
+	sqlite3_stmt *stmt = NULL;
+	if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO playlist_meta(name, kind) VALUES(?,?)", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(stmt, 2, (int)kind);
+		sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+	}
+}
+
+static void playlist_meta_ensure_default_locked(const char *name) {
+	sqlite3_stmt *stmt = NULL;
+	if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO playlist_meta(name, kind) VALUES(?,?)", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(stmt, 2, (int)LIBRARY_PLAYLIST_KIND_MUSIC);
+		sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+	}
+}
+
+static bool playlist_meta_get_locked(const char *name, library_playlist_kind_t *out) {
+	bool ok = false;
+	sqlite3_stmt *stmt = NULL;
+	if (sqlite3_prepare_v2(db, "SELECT kind FROM playlist_meta WHERE name=?", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			if (out) {
+				*out = (library_playlist_kind_t)sqlite3_column_int(stmt, 0);
+			}
+			ok = true;
+		}
+		sqlite3_finalize(stmt);
+	}
+	return ok;
+}
+
 bool library_playlist_create(const char *name) {
+	return library_playlist_create_kind(name, LIBRARY_PLAYLIST_KIND_MUSIC);
+}
+
+bool library_playlist_create_kind(const char *name, library_playlist_kind_t kind) {
 	char quoted[PLAYLIST_TABLE_MAX];
 	if (!playlist_table(name, quoted, sizeof(quoted))) {
 		return false;
@@ -7122,12 +7237,101 @@ bool library_playlist_create(const char *name) {
 	bool ok = false;
 	if (db && !playlist_table_exists_locked(name)) {
 		ok = playlist_create_locked(quoted);
+		if (ok) {
+			playlist_meta_set_locked(name, kind);
+		}
 	}
 	if (ok) {
 		bump_generation(GEN_PLAYLISTS);
 	}
 	pthread_mutex_unlock(&db_lock);
 	return ok;
+}
+
+bool library_playlist_get_kind(const char *name, library_playlist_kind_t *out) {
+	if (out) {
+		*out = LIBRARY_PLAYLIST_KIND_MUSIC;
+	}
+	if (!name || !name[0]) {
+		return false;
+	}
+	pthread_mutex_lock(&db_lock);
+	bool ok = false;
+	if (db) {
+		ok = playlist_meta_get_locked(name, out);
+		if (!ok && playlist_table_exists_locked(name)) {
+			// Existing playlists without metadata are music.
+			if (out) {
+				*out = LIBRARY_PLAYLIST_KIND_MUSIC;
+			}
+			ok = true;
+		}
+	}
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool library_playlist_set_kind(const char *name, library_playlist_kind_t kind) {
+	if (!name || !name[0]) {
+		return false;
+	}
+	pthread_mutex_lock(&db_lock);
+	bool ok = false;
+	if (db && playlist_table_exists_locked(name)) {
+		playlist_meta_set_locked(name, kind);
+		ok = true;
+	}
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+int library_playlist_names_by_kind(library_playlist_kind_t kind, char ***names_out) {
+	if (names_out) {
+		*names_out = NULL;
+	}
+	char **names = NULL;
+	int count = 0, capacity = 0;
+
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	const char *sql =
+		"SELECT substr(m.name, 5) FROM sqlite_master m"
+		" LEFT JOIN playlist_meta pm ON pm.name = substr(m.name, 5)"
+		" WHERE m.type='table' AND m.name LIKE 'M3U\\_%' ESCAPE '\\'"
+		" AND COALESCE(pm.kind, 0)=?"
+		" ORDER BY m.name COLLATE listorder";
+	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int(stmt, 1, (int)kind);
+		while (sqlite3_step(stmt) == SQLITE_ROW) {
+			const char *text = (const char *)sqlite3_column_text(stmt, 0);
+			if (!text || !text[0]) {
+				continue;
+			}
+			if (count == capacity) {
+				int grown = capacity ? capacity * 2 : 16;
+				char **bigger = realloc(names, (size_t)grown * sizeof(*names));
+				if (!bigger) {
+					break;
+				}
+				names = bigger;
+				capacity = grown;
+			}
+			names[count] = strdup(text);
+			if (!names[count]) {
+				break;
+			}
+			count++;
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+
+	if (names_out) {
+		*names_out = names;
+	} else {
+		library_playlist_names_free(names, count);
+	}
+	return count;
 }
 
 bool library_playlist_drop(const char *name) {
@@ -7141,6 +7345,14 @@ bool library_playlist_drop(const char *name) {
 		char sql[PLAYLIST_TABLE_MAX + 32];
 		snprintf(sql, sizeof(sql), "DROP TABLE %s", quoted);
 		ok = exec(sql);
+		if (ok) {
+			sqlite3_stmt *stmt = NULL;
+			if (sqlite3_prepare_v2(db, "DELETE FROM playlist_meta WHERE name=?", -1, &stmt, NULL) == SQLITE_OK) {
+				sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+				sqlite3_step(stmt);
+				sqlite3_finalize(stmt);
+			}
+		}
 	}
 	if (ok) {
 		bump_generation(GEN_PLAYLISTS);
@@ -7163,6 +7375,20 @@ bool library_playlist_rename(const char *name, const char *new_name) {
 		char sql[2 * PLAYLIST_TABLE_MAX + 32];
 		snprintf(sql, sizeof(sql), "ALTER TABLE %s RENAME TO %s", from, to);
 		ok = exec(sql);
+		if (ok) {
+			sqlite3_stmt *stmt = NULL;
+			bool meta_updated = false;
+			if (sqlite3_prepare_v2(db, "UPDATE playlist_meta SET name=? WHERE name=?", -1, &stmt, NULL) == SQLITE_OK) {
+				sqlite3_bind_text(stmt, 1, new_name, -1, SQLITE_TRANSIENT);
+				sqlite3_bind_text(stmt, 2, name, -1, SQLITE_TRANSIENT);
+				meta_updated = sqlite3_step(stmt) == SQLITE_DONE;
+				sqlite3_finalize(stmt);
+			}
+			if (meta_updated && sqlite3_changes(db) == 0) {
+				// No existing meta row (legacy DB edge case): keep it as music.
+				playlist_meta_set_locked(new_name, LIBRARY_PLAYLIST_KIND_MUSIC);
+			}
+		}
 	}
 	if (ok) {
 		bump_generation(GEN_PLAYLISTS);
@@ -7173,8 +7399,11 @@ bool library_playlist_rename(const char *name, const char *new_name) {
 
 // One row in, with the table already made and the lock already held.
 static bool playlist_append_locked(const char *quoted, const library_playlist_row_t *row) {
-	char sql[PLAYLIST_TABLE_MAX + 160];
-	snprintf(sql, sizeof(sql), "INSERT INTO %s(path,title,artist,seconds,present) VALUES(?,?,?,?,?)", quoted);
+	char sql[PLAYLIST_TABLE_MAX + 320];
+	snprintf(sql, sizeof(sql),
+			 "INSERT INTO %s(path,title,artist,seconds,present,entry_kind,feed_id,episode_id,enclosure,feed_title,image,feed_url,guid)"
+			 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			 quoted);
 
 	sqlite3_stmt *stmt = NULL;
 	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -7185,6 +7414,14 @@ static bool playlist_append_locked(const char *quoted, const library_playlist_ro
 	sqlite3_bind_text(stmt, 3, row->artist, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_int64(stmt, 4, row->seconds);
 	sqlite3_bind_int(stmt, 5, row->present ? 1 : 0);
+	sqlite3_bind_int(stmt, 6, (int)row->entry_kind);
+	sqlite3_bind_int64(stmt, 7, (sqlite3_int64)row->feed_id);
+	sqlite3_bind_int64(stmt, 8, (sqlite3_int64)row->episode_id);
+	sqlite3_bind_text(stmt, 9, row->enclosure, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(stmt, 10, row->feed_title, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(stmt, 11, row->image, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(stmt, 12, row->feed_url, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(stmt, 13, row->guid, -1, SQLITE_TRANSIENT);
 	bool ok = sqlite3_step(stmt) == SQLITE_DONE;
 	sqlite3_finalize(stmt);
 	return ok;
@@ -7196,7 +7433,11 @@ bool library_playlist_append(const char *name, const library_playlist_row_t *row
 		return false;
 	}
 	pthread_mutex_lock(&db_lock);
-	bool ok = db && playlist_create_locked(quoted) && playlist_append_locked(quoted, row);
+	bool ok = db && playlist_create_locked(quoted);
+	if (ok) {
+		playlist_meta_ensure_default_locked(name);
+		ok = playlist_append_locked(quoted, row);
+	}
 	if (ok) {
 		bump_generation(GEN_PLAYLISTS);
 	}
@@ -7204,8 +7445,9 @@ bool library_playlist_append(const char *name, const library_playlist_row_t *row
 	return ok;
 }
 
-// One row out of a statement that selected path,title,artist,seconds,present.
+// One row out of a statement that selected the playlist row columns.
 static void playlist_row_read(sqlite3_stmt *stmt, library_playlist_row_t *row) {
+	memset(row, 0, sizeof(*row));
 	const char *text = (const char *)sqlite3_column_text(stmt, 0);
 	snprintf(row->path, sizeof(row->path), "%s", text ? text : "");
 	text = (const char *)sqlite3_column_text(stmt, 1);
@@ -7214,6 +7456,19 @@ static void playlist_row_read(sqlite3_stmt *stmt, library_playlist_row_t *row) {
 	snprintf(row->artist, sizeof(row->artist), "%s", text ? text : "");
 	row->seconds = (long)sqlite3_column_int64(stmt, 3);
 	row->present = sqlite3_column_int(stmt, 4) != 0;
+	row->entry_kind = (uint8_t)sqlite3_column_int(stmt, 5);
+	row->feed_id = (long long)sqlite3_column_int64(stmt, 6);
+	row->episode_id = (long long)sqlite3_column_int64(stmt, 7);
+	text = (const char *)sqlite3_column_text(stmt, 8);
+	snprintf(row->enclosure, sizeof(row->enclosure), "%s", text ? text : "");
+	text = (const char *)sqlite3_column_text(stmt, 9);
+	snprintf(row->feed_title, sizeof(row->feed_title), "%s", text ? text : "");
+	text = (const char *)sqlite3_column_text(stmt, 10);
+	snprintf(row->image, sizeof(row->image), "%s", text ? text : "");
+	text = (const char *)sqlite3_column_text(stmt, 11);
+	snprintf(row->feed_url, sizeof(row->feed_url), "%s", text ? text : "");
+	text = (const char *)sqlite3_column_text(stmt, 12);
+	snprintf(row->guid, sizeof(row->guid), "%s", text ? text : "");
 }
 
 int library_playlist_page(const char *name, int offset, int count, library_playlist_row_t *out) {
@@ -7222,10 +7477,11 @@ int library_playlist_page(const char *name, int offset, int count, library_playl
 		return 0;
 	}
 
-	char sql[PLAYLIST_TABLE_MAX + 384];
+	char sql[PLAYLIST_TABLE_MAX + 512];
 	if (snprintf(sql, sizeof(sql),
-				 "SELECT p.path, " PLAYLIST_TITLE ", " PLAYLIST_ARTIST ", p.seconds, p.present FROM %s p"
-				 " ORDER BY p.idx LIMIT ? OFFSET ?",
+				 "SELECT p.path, " PLAYLIST_TITLE ", " PLAYLIST_ARTIST
+				 ", p.seconds, p.present, p.entry_kind, p.feed_id, p.episode_id, p.enclosure, p.feed_title, p.image, p.feed_url, p.guid"
+				 " FROM %s p ORDER BY p.idx LIMIT ? OFFSET ?",
 				 quoted) >= (int)sizeof(sql)) {
 		return 0;
 	}
@@ -7330,8 +7586,11 @@ library_playlist_writer_t *library_playlist_write_begin(const char *name) {
 		return NULL;
 	}
 
-	char sql[PLAYLIST_TABLE_MAX + 160];
-	snprintf(sql, sizeof(sql), "INSERT INTO %s(path,title,artist,seconds,present) VALUES(?,?,?,?,?)", quoted);
+	char sql[PLAYLIST_TABLE_MAX + 320];
+	snprintf(sql, sizeof(sql),
+			 "INSERT INTO %s(path,title,artist,seconds,present,entry_kind,feed_id,episode_id,enclosure,feed_title,image,feed_url,guid)"
+			 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			 quoted);
 
 	pthread_mutex_lock(&db_lock);
 	if (!db || !playlist_create_locked(quoted) || sqlite3_prepare_v2(db, sql, -1, &writer->stmt, NULL) != SQLITE_OK) {
@@ -7339,6 +7598,7 @@ library_playlist_writer_t *library_playlist_write_begin(const char *name) {
 		free(writer);
 		return NULL;
 	}
+	playlist_meta_ensure_default_locked(name);
 	writer->owns_transaction = exec_quiet("BEGIN");
 	pthread_mutex_unlock(&db_lock);
 	return writer;
@@ -7355,6 +7615,14 @@ bool library_playlist_write_row(library_playlist_writer_t *writer, const library
 	sqlite3_bind_text(writer->stmt, 3, row->artist, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_int64(writer->stmt, 4, row->seconds);
 	sqlite3_bind_int(writer->stmt, 5, row->present ? 1 : 0);
+	sqlite3_bind_int(writer->stmt, 6, (int)row->entry_kind);
+	sqlite3_bind_int64(writer->stmt, 7, (sqlite3_int64)row->feed_id);
+	sqlite3_bind_int64(writer->stmt, 8, (sqlite3_int64)row->episode_id);
+	sqlite3_bind_text(writer->stmt, 9, row->enclosure, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(writer->stmt, 10, row->feed_title, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(writer->stmt, 11, row->image, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(writer->stmt, 12, row->feed_url, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(writer->stmt, 13, row->guid, -1, SQLITE_TRANSIENT);
 	bool ok = sqlite3_step(writer->stmt) == SQLITE_DONE;
 	pthread_mutex_unlock(&db_lock);
 
