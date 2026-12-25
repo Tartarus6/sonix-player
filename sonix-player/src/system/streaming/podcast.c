@@ -71,6 +71,7 @@ static const char *interface_language_code(void) {
 		{"Ukrainian", "uk"},
 		{"Chinese", "zh,zh-cn"},
 		{"Portugu\xC3\xAAs BR", "pt,pt-br"},
+		{"Rom\xC3\xA2n\xC4\x83", "ro"},
 		{"\xC4\x8C"
 		 "e\xC5\xA1tina",
 		 "cs"},
