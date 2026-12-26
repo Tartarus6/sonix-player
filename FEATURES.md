@@ -203,7 +203,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 
 ## System
 
-- **Date and time** - automatic over Wi-Fi (the time zone is found by itself) or set by hand, with 24-hour or AM/PM clock and daylight saving time.
+- **Date and time** - Sync the clock over Wi-Fi or set it by hand. With automatic time enabled, choose a fixed UTC offset or let the network detect your time zone. Fixed offsets support manual daylight saving. Both 12-hour and 24-hour formats are available.
 - **Languages** - English, Italiano, Deutsch, Español, Français, Nederlands, Norsk, Polski, Português BR, Čeština, Russian, Українська, Chinese and Japanese. Titles in Korean, Thai and Arabic are shown too.
 - **Firmware update** - over the internet with the full list of changes, or from a `.upt` file on the card.
 - **About** - device, serial number, card space and version.

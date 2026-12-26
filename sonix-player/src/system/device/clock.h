@@ -40,7 +40,7 @@ void clock_remember(void);
 // offsets, with no daylight saving: switching zone moves the offset by an hour,
 // exactly as the original firmware treats it.
 //
-// Automatic: located by the network along with the time, as an IANA zone whose
+// Automatic time accepts a fixed offset too. Otherwise the zone is located by the network along with the time, as an IANA zone whose
 // rule moves between standard time and daylight saving on its own (see
 // clock_zone_automatic()).
 //
@@ -84,7 +84,7 @@ void clock_set_utc_offset_minutes(int minutes);
 // Returns immediately; the work happens on a detached thread, and a successful
 // answer is written straight through to the RTC. Called on every Wi-Fi
 // association, and rate-limited internally to one attempt per half hour.
-// The same attempt asks where the device is, for the time zone. Nothing happens
+// Only network zones need an IP lookup. Nothing happens
 // with the clock set to manual.
 void clock_network_sync(void);
 
@@ -101,9 +101,10 @@ bool clock_network_sync_now(void);
 // last one went: the page watches the count to know when to say something.
 unsigned clock_network_sync_result(bool *running, bool *ok);
 
-// True while the zone comes from the network: the clock is automatic and an
-// attempt has located the device at least once. The zone list and the daylight
-// saving switch are then the network's, not the user's.
+// Network lookup can be enabled before the first successful location.
+bool clock_zone_network_enabled(void);
+void clock_use_network_zone(void);
+// True when a network rule is actually in use.
 bool clock_zone_automatic(void);
 
 // The located zone's IANA name ("Europe/Rome"), or "" while

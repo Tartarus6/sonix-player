@@ -5,6 +5,7 @@
 #include <linux/rtc.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -95,7 +96,7 @@ static const char *const RTC_DEVICES[] = {"/dev/rtc0", "/dev/rtc", "/dev/misc/rt
 static int tz_offset_minutes = TZ_OFFSET_UNKNOWN;
 
 // The zone the network located, kept as [clock] zone and [clock] zone_rule so
-// it holds across a power-off. Used while the clock is automatic; by hand the
+// it holds across a power-off. Used unless time or zone is manual; then the
 // offset and the daylight saving switch below are what count.
 #define ZONE_TEXT_MAX 64
 static char zone_name[ZONE_TEXT_MAX];
@@ -104,9 +105,14 @@ static char zone_rule[ZONE_TEXT_MAX];
 // Automatic or manual, [clock] automatic. On unless switched off: before there
 // was a choice the network was always asked, and a device updated from then
 // keeps doing so.
-static bool auto_on = true;
+static atomic_bool auto_on = true;
+// An explicit selection survives Wi-Fi reconnects and changes of clock mode.
+// Both flags are also read by the NTP worker.
+static atomic_bool fixed_zone;
 
-static bool zone_active(void) { return auto_on && zone_rule[0]; }
+bool clock_zone_network_enabled(void) { return auto_on && !fixed_zone; }
+
+static bool zone_active(void) { return clock_zone_network_enabled() && zone_rule[0]; }
 
 // Daylight saving, kept apart from the offset. See clock.h: the list says
 // where, this says when, and the system gets the sum.
@@ -161,7 +167,7 @@ static int zone_standard_minutes(void) {
 	return january < july ? january : july;
 }
 
-// TZ as the mode says: the located zone's rule in automatic, the offset and the
+// TZ as the mode says: the located zone's rule when enabled, the offset and the
 // switch by hand. With neither known it is left alone.
 static void tz_refresh(void) {
 	if (zone_active()) {
@@ -209,12 +215,24 @@ void clock_set_utc_offset_minutes(int minutes) {
 	if (minutes < -TZ_MAX_OFFSET_SECONDS / 60 || minutes > TZ_MAX_OFFSET_SECONDS / 60) {
 		return;
 	}
-	tz_offset_minutes = minutes;
-	if (!zone_active()) {
-		tz_apply(tz_effective());
+	// Do not carry summer time from a previous location to a new offset.
+	if (!fixed_zone || minutes != tz_offset_minutes) {
+		tz_dst = false;
+		config_set_int("clock", "dst", 0);
 	}
+	fixed_zone = true;
+	config_set_bool("clock", "fixed_zone", true);
+	tz_offset_minutes = minutes;
+	tz_apply(tz_effective());
 	config_set_int("clock", "utc_offset_minutes", minutes);
 	config_save();
+}
+
+void clock_use_network_zone(void) {
+	fixed_zone = false;
+	config_set_bool("clock", "fixed_zone", false);
+	config_save();
+	tz_refresh();
 }
 
 bool clock_zone_automatic(void) { return zone_active(); }
@@ -437,7 +455,7 @@ static void *ntp_worker(void *unused) {
 	(void)unused;
 
 	pthread_t zone_thread;
-	bool zone_started = auto_on && pthread_create(&zone_thread, NULL, zone_worker, NULL) == 0;
+	bool zone_started = clock_zone_network_enabled() && pthread_create(&zone_thread, NULL, zone_worker, NULL) == 0;
 
 	time_t before = time(NULL);
 
@@ -529,7 +547,7 @@ bool clock_poll(void) {
 	pending_zone[0] = pending_rule[0] = '\0';
 	pthread_mutex_unlock(&ntp_lock);
 
-	if (!rule[0] || (strcmp(zone, zone_name) == 0 && strcmp(rule, zone_rule) == 0)) {
+	if (fixed_zone || !rule[0] || (strcmp(zone, zone_name) == 0 && strcmp(rule, zone_rule) == 0)) {
 		return false;
 	}
 	snprintf(zone_name, sizeof(zone_name), "%s", zone);
@@ -612,6 +630,7 @@ void clock_init(void) {
 		tz_offset_minutes = (int)saved_offset;
 		tz_dst = config_get_bool("clock", "dst", false);
 	}
+	fixed_zone = manual_offset_known() && config_get_bool("clock", "fixed_zone", false);
 	auto_on = config_get_bool("clock", "automatic", true);
 
 	// The located zone's rule as this build knows it, which may be newer than
