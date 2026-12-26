@@ -42,10 +42,7 @@ static lv_obj_t *h24_switch;
 static lv_obj_t *tz_value;	// the label at the right of the "Time zone" row
 static lv_obj_t *dst_pills[2]; // 0 = standard time, 1 = daylight saving
 
-// Manual or automatic, the tabs at the top. Automatic leaves the date, the
-// time, the zone and daylight saving to the network (clock_network_sync()):
-// their cards stay on the page, switched off and following the clock, with a
-// line saying how the network is doing. The 24-hour clock is still the user's.
+// Automatic locks the date and time rollers. The zone remains selectable.
 #define MODE_MANUAL 0
 #define MODE_AUTOMATIC 1
 static tabbar_t mode_tabs;
@@ -105,6 +102,7 @@ static void dst_pick_cb(lv_event_t *e) {
 		return;
 	}
 	clock_set_dst(want);
+	topbar_refresh_clock();
 	dst_paint();
 	// Changing daylight saving changes what time it is now, so the rollers are
 	// reread from the clock, exactly as for the zone itself.
@@ -256,8 +254,8 @@ static void h24_toggle_cb(lv_event_t *e) {
 // By hand, stated by the user rather than inferred: the RTC keeps UTC, and
 // nothing on the device can work out the offset to apply to it without being
 // told. The entries are fixed offsets, as the original firmware treats them;
-// daylight saving is a separate choice below the list. In automatic the network
-// locates the zone instead (clock_zone_automatic()), and the row shows where.
+// daylight saving is a separate choice below the list. By default automatic time also
+// locates the zone (clock_zone_automatic()), and the row shows where.
 
 // `places` is the tag of the cities beside the offset, not the cities
 // themselves: a zone list that says "Londra, Lisbona" to somebody reading the
@@ -320,7 +318,8 @@ static const timezone_t TIMEZONES[] = {
 // The green every list in this interface uses to mark the chosen entry.
 #define TZ_CHECK_GREEN lv_color_make(46, 194, 126)
 
-static lv_obj_t *tz_checks[TIMEZONE_COUNT];
+// Row zero restores IP lookup. The remaining rows are fixed offsets.
+static lv_obj_t *tz_checks[TIMEZONE_COUNT + 1];
 
 // "UTC+01:00". Always with a sign and always two digits: lined up in a column,
 // the entries can be scanned by eye instead of read one by one. Real offsets
@@ -336,13 +335,16 @@ static void tz_format_offset(int minutes, char *out, size_t size) {
 // first boot the zone is unknown, and ticking London would state something the
 // user never said.
 static int tz_selected_index(void) {
+	if (clock_zone_network_enabled()) {
+		return 0;
+	}
 	if (!clock_utc_offset_known()) {
 		return -1;
 	}
 	int minutes = clock_utc_offset_minutes();
 	for (int i = 0; i < TIMEZONE_COUNT; i++) {
 		if (TIMEZONES[i].minutes == minutes) {
-			return i;
+			return i + 1;
 		}
 	}
 	return -1;
@@ -353,7 +355,7 @@ static void seed_rollers_from_clock(void);
 static void tz_paint(void) {
 	int selected = tz_selected_index();
 
-	for (int i = 0; i < TIMEZONE_COUNT; i++) {
+	for (int i = 0; i <= TIMEZONE_COUNT; i++) {
 		if (!tz_checks[i]) {
 			continue;
 		}
@@ -384,7 +386,7 @@ static void tz_paint(void) {
 		char text[96];
 		snprintf(text, sizeof(text), "%s (%s)", city, offset);
 		lv_label_set_text(tz_value, text);
-	} else if (selected < 0) {
+	} else if (!clock_utc_offset_known()) {
 		lv_label_set_text(tz_value, tr("timeset_not_set"));
 	} else {
 		lv_label_set_text(tz_value, offset);
@@ -412,14 +414,23 @@ static void tz_back_cb(lv_event_t *e) {
 	tz_close();
 }
 
+static void mode_paint(void);
+
 static void tz_pick_cb(lv_event_t *e) {
 	int index = (int)(intptr_t)lv_event_get_user_data(e);
-	if (index < 0 || index >= TIMEZONE_COUNT) {
+	if (index < 0 || index > TIMEZONE_COUNT) {
 		return;
 	}
 
-	clock_set_utc_offset_minutes(TIMEZONES[index].minutes);
-	tz_paint();
+	if (index == 0) {
+		clock_use_network_zone();
+		if (auto_wifi_online()) {
+			clock_network_sync_now();
+		}
+	} else {
+		clock_set_utc_offset_minutes(TIMEZONES[index - 1].minutes);
+	}
+	mode_paint();
 
 	// Changing the zone changes what time it is now, so the rollers are reread
 	// from the clock; otherwise confirming would write the old time under the
@@ -436,6 +447,7 @@ static void tz_open_cb(lv_event_t *e) {
 		return;
 	}
 	tz_paint();
+	lv_obj_set_hidden(lv_obj_get_child(tz_list, 0), !clock_auto_enabled());
 	lv_obj_set_hidden(tz_panel, false);
 	lv_obj_move_foreground(tz_panel);
 
@@ -490,16 +502,13 @@ static lv_obj_t *make_card(lv_obj_t *parent) {
 // ---------------------------------------------------------------------------
 
 // Switched off, the cards stay where they are, dimmed and deaf to the finger.
-static void cards_enable(bool on) {
-	if (tz_card) {
-		lv_obj_set_style_opa(tz_card, on ? LV_OPA_COVER : LV_OPA_40, 0);
-		lv_obj_set_clickable(tz_card, on);
-	}
+static void cards_enable(bool manual) {
 	lv_obj_t *const cards[] = {date_card, time_card, dst_card};
 	for (size_t c = 0; c < sizeof(cards) / sizeof(cards[0]); c++) {
 		if (!cards[c]) {
 			continue;
 		}
+		bool on = manual || (cards[c] == dst_card && !clock_zone_network_enabled());
 		lv_obj_set_style_opa(cards[c], on ? LV_OPA_COVER : LV_OPA_40, 0);
 		uint32_t count = lv_obj_get_child_count(cards[c]);
 		for (uint32_t i = 0; i < count; i++) {
@@ -539,7 +548,7 @@ static void auto_status_paint(void) {
 		tag = "timeset_auto_syncing";
 	} else if (syncs != auto_seen_syncs && !ok) {
 		tag = "timeset_auto_failed";
-	} else if (syncs != auto_seen_syncs && !clock_zone_automatic()) {
+	} else if (syncs != auto_seen_syncs && clock_zone_network_enabled() && !clock_zone_automatic()) {
 		tag = "timeset_auto_no_zone";
 	} else if (syncs != auto_seen_syncs) {
 		tag = "timeset_auto_synced";
@@ -923,7 +932,7 @@ static void build_timezone_panel(gui_config_t *cfg) {
 	lv_obj_set_flex_align(tz_list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_scroll_dir(tz_list, LV_DIR_VER);
 
-	for (int i = 0; i < TIMEZONE_COUNT; i++) {
+	for (int i = 0; i <= TIMEZONE_COUNT; i++) {
 		lv_obj_t *row = lv_btn_create(tz_list);
 		lv_obj_set_size(row, lv_pct(100), 74);
 		lv_obj_add_style(row, &theme_style_card, 0);
@@ -943,16 +952,20 @@ static void build_timezone_panel(gui_config_t *cfg) {
 		// offset is what is looked for, the places are what make it
 		// recognisable.
 		char offset[16];
-		tz_format_offset(TIMEZONES[i].minutes, offset, sizeof(offset));
+		if (i > 0) {
+			tz_format_offset(TIMEZONES[i - 1].minutes, offset, sizeof(offset));
+		}
 
 		lv_obj_t *offset_label = lv_label_create(row);
-		lv_label_set_text(offset_label, offset);
-		lv_obj_set_width(offset_label, 118);
+		lv_label_set_text(offset_label, i ? offset : tr("timeset_automatic"));
+		if (i) {
+			lv_obj_set_width(offset_label, 118);
+		}
 		lv_obj_add_style(offset_label, &theme_style_text, 0);
 		lv_obj_set_style_text_font(offset_label, &font_ui_22, 0);
 
 		lv_obj_t *places = lv_label_create(row);
-		lv_label_set_text(places, tr(TIMEZONES[i].places));
+		lv_label_set_text(places, i ? tr(TIMEZONES[i - 1].places) : "");
 		lv_label_set_long_mode(places, LV_LABEL_LONG_DOT);
 		lv_obj_set_flex_grow(places, 1);
 		lv_obj_set_height(places, lv_font_get_line_height(&font_ui_20));
