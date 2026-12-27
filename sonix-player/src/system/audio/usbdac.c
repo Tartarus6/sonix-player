@@ -170,7 +170,9 @@ static void force_reenumeration(void) {
 			continue;
 		}
 		write_file(PATHS[i], "1");
-		usleep(300 * 1000);
+		// 700 ms gives Windows USB hubs enough time to drop the cached
+		// mass-storage descriptor before re-enumerating as UAC2 audio.
+		usleep(700 * 1000);
 		write_file(PATHS[i], "0");
 		printf("usbdac: re-enumeration forced via %s\n", PATHS[i]);
 		return;
@@ -262,6 +264,8 @@ static bool gadget_build(void) {
 	// the gadget may not exist, or may already be idle.
 	write_file("/sys/kernel/config/usb_gadget/adb_demo/UDC", "\n");
 	write_file(GADGET "/UDC", "\n");
+	// Let the controller finish unbinding before mutating descriptors.
+	usleep(200 * 1000);
 
 	if (!path_exists(GADGET)) {
 		if (mkdir(GADGET, 0755) != 0 && errno != EEXIST) {
@@ -621,11 +625,17 @@ static void *start_main(void *arg) {
 
 	running = true;
 	if (!wait_for_node()) {
-		set_error(tr("usbdac_device_missing"));
-		running = false;
-		gadget_teardown();
-		usb_set_dac_mode(false);
-		goto failed;
+		// Retry once with a fresh soft disconnect in case the host missed the
+		// first enumeration window while switching from mass storage.
+		fprintf(stderr, "usbdac: %s did not appear; retrying re-enumeration once\n", UAC_NODE);
+		force_reenumeration();
+		if (!wait_for_node()) {
+			set_error(tr("usbdac_device_missing"));
+			running = false;
+			gadget_teardown();
+			usb_set_dac_mode(false);
+			goto failed;
+		}
 	}
 
 	node_fd = open(UAC_NODE, O_RDWR);
