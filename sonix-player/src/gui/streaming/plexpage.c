@@ -116,6 +116,7 @@ typedef enum {
 	JOB_FETCH_LIBS,
 	JOB_RECENT_ADDED,
 	JOB_RECENT_PLAYED,
+	JOB_ALL_TRACKS,
 	JOB_ALBUMS,
 	JOB_ARTISTS,
 	JOB_PLAYLISTS,
@@ -387,6 +388,15 @@ static void *worker_thread(void *arg) {
 				cap = PLEX_PAGE_LIMIT;
 			}
 			count = plex_recently_played(j.offset, res_tracks + j.offset, cap);
+			ok = (count >= 0);
+			break;
+		}
+		case JOB_ALL_TRACKS: {
+			int cap = PLEX_MAX_HELD - j.offset;
+			if (cap > PLEX_PAGE_LIMIT) {
+				cap = PLEX_PAGE_LIMIT;
+			}
+			count = plex_all_tracks(j.offset, res_tracks + j.offset, cap);
 			ok = (count >= 0);
 			break;
 		}
@@ -952,6 +962,13 @@ static void open_section(job_kind_t kind, list_kind_t lkind, const char *title) 
 	j.kind = kind;
 	snprintf(j.text, sizeof(j.text), "%s", title);
 	start_job(&j);
+}
+
+static void hub_all_tracks_cb(lv_event_t *e) {
+	(void)e;
+	if (!switcher_back_drag_active() && !player_sheet_drag_active()) {
+		open_section(JOB_ALL_TRACKS, LIST_TRACKS, "All Tracks");
+	}
 }
 
 static void hub_recent_played_cb(lv_event_t *e) {
@@ -1819,6 +1836,7 @@ static void job_done_async(void *user) {
 		break;
 
 	case JOB_RECENT_PLAYED:
+	case JOB_ALL_TRACKS:
 	case JOB_ALBUMS:
 	case JOB_ARTISTS:
 	case JOB_PLAYLISTS:
@@ -2087,9 +2105,45 @@ void plexpage_init(gui_config_t *cfg) {
 	lv_obj_set_scroll_dir(hub_recent_row, LV_DIR_HOR);
 	lv_obj_set_scrollbar_mode(hub_recent_row, LV_SCROLLBAR_MODE_OFF);
 
-	// 2x2 Quick Library cards
+	// Library section: full-width All Tracks (A-Z) + balanced 2x2 grid
 	settingsrow_heading(hub_scroll, "Library");
 	int tile_w = (inner_w - 10) / 2;
+
+	lv_obj_t *all_row = lv_obj_create(hub_scroll);
+	lv_obj_remove_style_all(all_row);
+	lv_obj_set_size(all_row, inner_w, 60);
+	lv_obj_add_style(all_row, &theme_style_card, 0);
+	lv_obj_add_style(all_row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(all_row, 14, 0);
+	lv_obj_set_style_pad_hor(all_row, 14, 0);
+	lv_obj_set_flex_flow(all_row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(all_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(all_row, 12, 0);
+	lv_obj_set_clickable(all_row, true);
+	lv_obj_add_event_cb(all_row, hub_all_tracks_cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_t *all_badge = lv_obj_create(all_row);
+	lv_obj_remove_style_all(all_badge);
+	lv_obj_set_clickable(all_badge, false);
+	lv_obj_set_size(all_badge, 32, 32);
+	lv_obj_set_style_radius(all_badge, 9, 0);
+	lv_obj_set_style_bg_color(all_badge, plex_tint_bg(), 0);
+	lv_obj_set_style_bg_opa(all_badge, LV_OPA_COVER, 0);
+	lv_obj_t *all_ic = lv_image_create(all_badge);
+	lv_image_set_src(all_ic, &icon_music_note);
+	lv_obj_set_style_image_recolor(all_ic, PLEX_GOLD, 0);
+	lv_obj_set_style_image_recolor_opa(all_ic, LV_OPA_COVER, 0);
+	lv_obj_center(all_ic);
+
+	lv_obj_t *all_lbl = lv_label_create(all_row);
+	lv_obj_set_flex_grow(all_lbl, 1);
+	lv_label_set_text(all_lbl, "All Tracks (A-Z)");
+	lv_obj_set_style_text_font(all_lbl, &font_ui_18, 0);
+	lv_obj_add_style(all_lbl, &theme_style_text, 0);
+
+	lv_obj_t *all_ch = lv_image_create(all_row);
+	lv_image_set_src(all_ch, &icon_chevron_right);
+	lv_obj_add_style(all_ch, &theme_style_icon, 0);
 
 	lv_obj_t *grid_r1 = lv_obj_create(hub_scroll);
 	lv_obj_remove_style_all(grid_r1);

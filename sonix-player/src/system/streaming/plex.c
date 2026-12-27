@@ -1033,6 +1033,21 @@ int plex_recently_played(int offset, plex_track_t *out, int max) {
 	return count;
 }
 
+int plex_all_tracks(int offset, plex_track_t *out, int max) {
+	if (!require_lib()) {
+		return -1;
+	}
+	char url[PLEX_URL_MAX + 128];
+	snprintf(url, sizeof(url), "%s/library/sections/%s/all?type=10&sort=titleSort:asc", cfg_server_url, cfg_lib_key);
+	char *body = NULL;
+	if (!plex_http_get_json(url, active_token(), offset, max, &body, NULL)) {
+		return -1;
+	}
+	int count = parse_tracks(body, out, max);
+	free(body);
+	return count;
+}
+
 int plex_albums(int offset, plex_album_t *out, int max) {
 	if (!require_lib()) {
 		return -1;

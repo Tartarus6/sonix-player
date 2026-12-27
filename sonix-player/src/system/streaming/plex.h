@@ -193,6 +193,7 @@ void plex_select_library(const plex_library_t *lib);
 
 int plex_recently_added(int offset, plex_album_t *out, int max);
 int plex_recently_played(int offset, plex_track_t *out, int max);
+int plex_all_tracks(int offset, plex_track_t *out, int max);
 int plex_albums(int offset, plex_album_t *out, int max);
 int plex_artists(int offset, plex_artist_t *out, int max);
 int plex_playlists(int offset, plex_playlist_t *out, int max);
