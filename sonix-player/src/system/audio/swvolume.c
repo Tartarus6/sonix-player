@@ -4,6 +4,7 @@
 #include "src/system/audio/usbaudio.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -101,37 +102,35 @@ int64_t swvolume_coefficient(int percent) {
 // Bluetooth is asked first and separately: usbaudio_poll() gives up as soon as
 // Bluetooth is playing, so a USB card that was in use keeps saying so while the
 // sound is going over the air.
-// The gain usbaudio.c asked for, as a Q31 coefficient; 0 is silence. Written
-// whole by the thread that moves the volume and read by the playback thread,
-// the same word-sized handoff as sw_index.
-static volatile int64_t usb_gain_q31 = 2147483648LL;
-static volatile bool usb_gain_set;
+// Zero means mute. UINT32_MAX is above the largest gain, so it can mean
+// no override without a separate flag that playback has to read.
+#define USB_GAIN_UNITY UINT32_C(2147483648)
+#define USB_GAIN_UNSET UINT32_MAX
+static _Atomic(uint32_t) usb_gain_q31 = USB_GAIN_UNSET;
 
 void swvolume_set_usb_gain(long db100, bool mute) {
 	if (db100 > 0) {
 		db100 = 0;
 	}
-	usb_gain_q31 = mute ? 0 : (int64_t)(pow(10.0, (double)db100 / 2000.0) * 2147483648.0);
-	usb_gain_set = true;
+	atomic_store(&usb_gain_q31, mute ? 0 : (uint32_t)(pow(10.0, (double)db100 / 2000.0) * USB_GAIN_UNITY));
 }
 
-void swvolume_clear_usb_gain(void) {
-	usb_gain_set = false;
-	usb_gain_q31 = 2147483648LL;
-}
+void swvolume_clear_usb_gain(void) { atomic_store(&usb_gain_q31, USB_GAIN_UNSET); }
 
-bool swvolume_active(void) {
+static bool gain_applies(uint32_t usb_gain) {
 	if (audio_output_is_bluetooth()) {
 		return false;
 	}
 	if (!usbaudio_active()) {
 		return false;
 	}
-	if (usb_gain_set) {
-		return usb_gain_q31 < 2147483648LL;
+	if (usb_gain != USB_GAIN_UNSET) {
+		return usb_gain < USB_GAIN_UNITY;
 	}
 	return !usbaudio_has_volume_control();
 }
+
+bool swvolume_active(void) { return gain_applies(atomic_load(&usb_gain_q31)); }
 
 // What to do with this buffer: the Q31 coefficient, or one of two answers that
 // are not a multiply.
@@ -143,20 +142,14 @@ typedef enum {
 
 static sw_action_t gain_now(int64_t *gain) {
 	*gain = 0;
-	if (!table_ready || !swvolume_active()) {
+	uint32_t usb_gain = atomic_load(&usb_gain_q31);
+	if (!table_ready || !gain_applies(usb_gain)) {
 		return SW_PASS;
 	}
 
-	if (usb_gain_set) {
-		int64_t q31 = usb_gain_q31;
-		if (q31 == 0) {
-			return SW_MUTE;
-		}
-		if (q31 >= 2147483648LL) {
-			return SW_PASS;
-		}
-		*gain = q31;
-		return SW_SCALE;
+	if (usb_gain != USB_GAIN_UNSET) {
+		*gain = usb_gain;
+		return usb_gain == 0 ? SW_MUTE : SW_SCALE;
 	}
 
 	int idx = clamp_index(sw_index);
