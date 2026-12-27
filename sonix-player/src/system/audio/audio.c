@@ -4613,7 +4613,8 @@ void audio_get_output_device(char *out, size_t out_size) {
 
 static int external_frame_bytes = 4;
 static pthread_mutex_t external_lock = PTHREAD_MUTEX_INITIALIZER;
-// The claim survives a failed route reopen until its writer calls end().
+// If reopening the device fails, the owning thread still has to call
+// audio_external_end() before another source can use the output.
 static bool external_owned;
 static pthread_t external_owner;
 
@@ -4730,8 +4731,7 @@ static bool wait_for_yielding_output(void) {
 	return false;
 }
 
-// Called with external_lock held: the format and ownership are published in
-// the same critical section, and a different writer never inherits them.
+// Hold external_lock from the ownership check until the stream is open.
 static bool external_claim_locked(int sample_rate, int channels, int bits, int buffer_ms, bool yielding) {
 	if (external_owned) {
 		return false;
@@ -4816,8 +4816,8 @@ bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int 
 
 	gapless_release();
 	pthread_mutex_lock(&external_lock);
-	// Local playback publishes PLAYING before it waits for a yielding PCM.
-	// Checking here prevents a late tool start after that wait has finished.
+	// Local playback sets PLAYING before waiting for the output. Check here
+	// so this source can't take the output just as a track is starting.
 	bool ok = audio_get_status() != AUDIO_STATUS_PLAYING &&
 			  external_claim_locked(sample_rate, channels, bits, buffer_ms, true);
 	pthread_mutex_unlock(&external_lock);

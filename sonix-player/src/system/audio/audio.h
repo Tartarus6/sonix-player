@@ -207,7 +207,7 @@ bool audio_output_is_bluetooth(void);
 // to put out, which is exactly what the stock firmware does with them.
 //
 // Stop local playback before calling begin(): one PCM takes one writer.
-// Only the thread that successfully began a stream may write to or end it.
+// Only the thread that opened the stream can write to it or close it.
 // Frames are interleaved in the format `bits` asked for, and `count` is frames,
 // not bytes -- AirPlay hands over 32-bit stereo, so a frame is eight bytes.
 // ---------------------------------------------------------------------------
@@ -241,11 +241,10 @@ bool audio_external_begin(int sample_rate, int channels, int bits);
 // keep the pace of 59.73 frames per second.
 bool audio_external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms);
 
-// begin_latency() for a source that gives the output up to anyone, such as
-// the metronome or the noise generator. It does not share a PCM another source holds (that one is asked
-// back first, and false comes back if it is not), and a later begin() from any
-// other source sets audio_external_wanted() and waits for it to end before
-// opening its own.
+// Like audio_external_begin_latency(), but gives up the output on request.
+// If another source won't release the output, this returns false. After
+// opening, check audio_external_wanted() between writes and call
+// audio_external_end() if it returns true.
 bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int buffer_ms);
 int audio_external_write(const void *frames, int count);
 void audio_external_end(void);
