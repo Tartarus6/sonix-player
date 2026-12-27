@@ -253,6 +253,27 @@ static bool first_udc(char *out, size_t out_size) {
 	return found;
 }
 
+// Unbinds every gadget directory under configfs so whichever one currently
+// owns the controller (android0, adb_demo, etc.) releases it before UAC binds.
+static void unbind_all_gadgets(void) {
+	DIR *dir = opendir("/sys/kernel/config/usb_gadget");
+	if (!dir) {
+		write_file("/sys/kernel/config/usb_gadget/adb_demo/UDC", "\n");
+		write_file(GADGET "/UDC", "\n");
+		return;
+	}
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		char path[512];
+		snprintf(path, sizeof(path), "/sys/kernel/config/usb_gadget/%s/UDC", de->d_name);
+		write_file(path, "\n");
+	}
+	closedir(dir);
+}
+
 // Each step separately, with each failure named: a build that fails has to say
 // which write failed and with what errno, because every one has a different
 // cause.
@@ -262,8 +283,7 @@ static bool gadget_build(void) {
 	// Off the controller first: one controller takes one gadget, and a bound
 	// configuration cannot be changed. Neither write is required to succeed --
 	// the gadget may not exist, or may already be idle.
-	write_file("/sys/kernel/config/usb_gadget/adb_demo/UDC", "\n");
-	write_file(GADGET "/UDC", "\n");
+	unbind_all_gadgets();
 	// Let the controller finish unbinding before mutating descriptors.
 	usleep(200 * 1000);
 
@@ -350,11 +370,25 @@ static bool gadget_build(void) {
 		set_error(tr("usbdac_no_controller"));
 		return false;
 	}
-	if (!write_file(GADGET "/UDC", udc)) {
+	bool bound = false;
+	int last_err = 0;
+	for (int attempt = 0; attempt < 5; attempt++) {
+		if (write_file(GADGET "/UDC", udc)) {
+			bound = true;
+			break;
+		}
+		last_err = errno;
+		if (last_err != EBUSY) {
+			break;
+		}
+		unbind_all_gadgets();
+		usleep(200 * 1000);
+	}
+	if (!bound) {
 		// This is where a malformed descriptor set shows up, and the errno is
 		// the only clue: EBUSY means something else still holds the
 		// controller, EINVAL means the gadget itself was refused.
-		set_error(tr("usbdac_bind_failed"), udc, strerror(errno));
+		set_error(tr("usbdac_bind_failed"), udc, strerror(last_err ? last_err : errno));
 		return false;
 	}
 	printf("usbdac: gadget bound to %s\n", udc);
