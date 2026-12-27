@@ -2650,6 +2650,23 @@ static void seek_flush(snd_pcm_t *pcm, bool already_dropped) {
 	snd_pcm_prepare(pcm);
 }
 
+// Called with audio_mutex held. A yielding source can hold external_lock
+// while it checks the playback state, so wait without holding audio_mutex.
+static bool resume_output_ready(void) {
+	pthread_mutex_unlock(&audio_mutex);
+	bool ready = wait_for_yielding_output();
+	pthread_mutex_lock(&audio_mutex);
+	if (play_request || audio_command != AUDIO_CMD_PLAY || seek_request) {
+		return false;
+	}
+	if (!ready) {
+		fprintf(stderr, "audio: the yielding source did not release the output for resume\n");
+		audio_command = AUDIO_CMD_PAUSE;
+		playback_status = AUDIO_STATUS_PAUSED;
+	}
+	return ready;
+}
+
 static void play_wav_file(const char *filepath) {
 	FILE *f = NULL;
 	wav_info_t info;
@@ -2864,6 +2881,10 @@ static void play_wav_file(const char *filepath) {
 				audio_command = AUDIO_CMD_PLAY;
 			}
 			if (is_paused) {
+				if (!resume_output_ready()) {
+					pthread_mutex_unlock(&audio_mutex);
+					continue;
+				}
 				// An unpause always reopens the device from scratch, even after
 				// a one-second pause. Reusing the stopped stream (dropped at
 				// the pause, prepared now) leaves this driver in a bad state:
@@ -3552,6 +3573,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				audio_command = AUDIO_CMD_PLAY;
 			}
 			if (is_paused) {
+				if (!resume_output_ready()) {
+					pthread_mutex_unlock(&audio_mutex);
+					continue;
+				}
 				// An unpause always reopens the device from scratch -- see the
 				// twin comment in the WAV loop. Drop-at-pause plus
 				// prepare-at-resume leaves this driver's stream in a bad state:
@@ -4681,14 +4706,28 @@ static bool external_wait_closed(int ms) {
 #define EXTERNAL_YIELD_WAIT_MS 1000
 
 static bool wait_for_yielding_output(void) {
-	pthread_mutex_lock(&external_lock);
-	bool ok = true;
-	if (external_owned && external_yielding) {
-		external_wanted = true;
-		ok = external_wait_closed(EXTERNAL_YIELD_WAIT_MS);
-	}
-	pthread_mutex_unlock(&external_lock);
-	return ok;
+	// Opening or rerouting a stream can hold external_lock. Count time spent
+	// waiting for the lock as part of the local playback handoff.
+	unsigned long start_ms = log_ms();
+	bool asked_to_yield = false;
+	do {
+		int err = pthread_mutex_trylock(&external_lock);
+		if (err == 0) {
+			if (!external_owned || (!asked_to_yield && !external_yielding)) {
+				pthread_mutex_unlock(&external_lock);
+				return true;
+			}
+			if (external_yielding) {
+				external_wanted = true;
+				asked_to_yield = true;
+			}
+			pthread_mutex_unlock(&external_lock);
+		} else if (err != EBUSY) {
+			return false;
+		}
+		usleep(10 * 1000);
+	} while (log_ms() - start_ms < EXTERNAL_YIELD_WAIT_MS);
+	return false;
 }
 
 // Called with external_lock held: the format and ownership are published in
