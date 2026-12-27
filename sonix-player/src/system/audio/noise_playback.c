@@ -19,8 +19,8 @@
 #define BUFFER_MS 80
 
 static atomic_int status = NOISE_IDLE;
-// The GUI thread alone starts and joins the worker. The chosen colour is fixed
-// until that worker exits; status is the only state shared while it runs.
+// Only the GUI thread starts or joins the worker. It chooses the colour
+// before starting the worker and leaves it alone until the worker exits.
 static pthread_t worker;
 static bool joinable;
 static noise_colour_t selected_colour;
@@ -44,7 +44,7 @@ static bool output_busy(void) {
 }
 
 static void finish(noise_status_t result) {
-	// A stop requested during an open or failed write isn't an error to show.
+	// If the user pressed Stop, go idle instead of showing a playback error.
 	int expected = NOISE_ACTIVE;
 	if (!atomic_compare_exchange_strong(&status, &expected, result)) {
 		atomic_store(&status, NOISE_IDLE);
@@ -84,8 +84,8 @@ static void *play_noise(void *unused) {
 			}
 			break;
 		}
-		// ALSA normally paces the generator. Cap the lead if it doesn't
-		// (for example, when running with an ALSA null output).
+		// ALSA usually makes writes wait for room. If writes return immediately
+		// (for example, with the null output), sleep to keep pace with playback.
 		uint64_t after = now_us();
 		deadline += CHUNK_MS * 1000u;
 		uint64_t limit = after + BUFFER_MS * 1000u;
