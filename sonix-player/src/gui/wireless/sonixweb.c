@@ -28,15 +28,19 @@ static lv_obj_t *status_label;
 static lv_obj_t *wifi_row;
 static lv_timer_t *page_timer;
 
+// Hides an LVGL object on the SonixWeb page.
 static void hide(lv_obj_t *obj) { lv_obj_set_hidden(obj, true); }
+// Shows an LVGL object on the SonixWeb page.
 static void show(lv_obj_t *obj) { lv_obj_set_hidden(obj, false); }
 
+// Returns true when Wi-Fi is connected and has been assigned an IPv4 address.
 static bool wifi_is_connected(void) {
 	wifi_status_t status;
 	wifi_get_status(&status);
 	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
 }
 
+// Synchronizes the toggle, QR code, URL text, and Wi-Fi shortcut with server state.
 static void refresh(void) {
 	bool on = sonixweb_get_enabled();
 	if (toggle) {
@@ -96,10 +100,12 @@ static void refresh(void) {
 	lv_label_set_text(status_label, buf);
 }
 
+// Returns the active UI theme accent colour as a 24-bit 0xRRGGBB integer.
 static uint32_t current_accent_rgb(void) {
 	return lv_color_to_u32(theme_accent_preset(theme_get_accent())) & 0xFFFFFFu;
 }
 
+// Handles user toggling of the SonixWeb on/off switch and updates the accent colour.
 static void toggle_changed_cb(lv_event_t *e) {
 	(void)e;
 	bool on = lv_obj_has_state(toggle, LV_STATE_CHECKED);
@@ -108,16 +114,19 @@ static void toggle_changed_cb(lv_event_t *e) {
 	refresh();
 }
 
+// Opens the Wi-Fi settings page when the user taps the shortcut row.
 static void wifi_row_cb(lv_event_t *e) {
 	(void)e;
 	switch_screen(wifisettings_screen);
 }
 
+// Periodic timer callback that keeps the displayed IP, QR code, and active peer fresh.
 static void page_poll_cb(lv_timer_t *t) {
 	(void)t;
 	refresh();
 }
 
+// Refreshes accent/status and resumes polling when the SonixWeb page becomes visible.
 static void screen_loaded_cb(lv_event_t *e) {
 	(void)e;
 	sonixweb_set_accent(current_accent_rgb());
@@ -127,6 +136,7 @@ static void screen_loaded_cb(lv_event_t *e) {
 	}
 }
 
+// Pauses status polling while the SonixWeb page is off-screen to avoid wasted work.
 static void screen_unloaded_cb(lv_event_t *e) {
 	(void)e;
 	if (page_timer) {
@@ -134,6 +144,7 @@ static void screen_unloaded_cb(lv_event_t *e) {
 	}
 }
 
+// Creates all LVGL widgets for the Wireless -> SonixWeb settings screen.
 void sonixweb_page_init(gui_config_t *cfg) {
 	sonixweb_set_card_root(cfg->sd_root_path);
 	sonixweb_set_accent(current_accent_rgb());

@@ -64,6 +64,7 @@ static char db_path[600];
 static char card_root[600];
 static char device_name_text[128];
 
+// Returns monotonic clock time in milliseconds for timeouts and activity tracking.
 static uint32_t now_ms(void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -74,6 +75,7 @@ static uint32_t now_ms(void) {
 // Public API
 // ---------------------------------------------------------------------------
 
+// Reads whether SonixWeb is enabled in config (defaults to on in HOST_BUILD).
 bool sonixweb_get_enabled(void) {
 	pthread_mutex_lock(&lock);
 	bool on = enabled;
@@ -81,6 +83,7 @@ bool sonixweb_get_enabled(void) {
 	return on;
 }
 
+// Persists the [wireless] sonixweb toggle and saves the device config.
 void sonixweb_set_enabled(bool on) {
 	pthread_mutex_lock(&lock);
 	enabled = on;
@@ -89,6 +92,7 @@ void sonixweb_set_enabled(bool on) {
 	config_save();
 }
 
+// Returns true if a browser client sent a request within the recent activity window.
 bool sonixweb_is_active(void) {
 	pthread_mutex_lock(&lock);
 	bool active = last_seen_ms != 0 && (uint32_t)(now_ms() - last_seen_ms) < PEER_ALIVE_MS;
@@ -96,6 +100,7 @@ bool sonixweb_is_active(void) {
 	return active;
 }
 
+// Reports whether the optional port 80 listener is currently bound.
 bool sonixweb_has_port80(void) {
 	pthread_mutex_lock(&lock);
 	bool h = g_has_port80;
@@ -103,6 +108,7 @@ bool sonixweb_has_port80(void) {
 	return h;
 }
 
+// Copies the formatted server host:port address for display on the device UI.
 void sonixweb_address(char *out, size_t out_size) {
 	if (!out || out_size == 0) {
 		return;
@@ -112,6 +118,7 @@ void sonixweb_address(char *out, size_t out_size) {
 	pthread_mutex_unlock(&lock);
 }
 
+// Copies the IP address of the most recently active browser client.
 void sonixweb_peer(char *out, size_t out_size) {
 	if (!out || out_size == 0) {
 		return;
@@ -121,18 +128,21 @@ void sonixweb_peer(char *out, size_t out_size) {
 	pthread_mutex_unlock(&lock);
 }
 
+// Updates the UI accent colour (0xRRGGBB) exposed to the web player via /api/info.
 void sonixweb_set_accent(uint32_t rgb) {
 	pthread_mutex_lock(&lock);
 	accent_rgb = rgb & 0xFFFFFFu;
 	pthread_mutex_unlock(&lock);
 }
 
+// Stores the library.db path configured once at application startup.
 void sonixweb_set_db_path(const char *path) {
 	pthread_mutex_lock(&lock);
 	snprintf(db_path, sizeof(db_path), "%s", path ? path : "");
 	pthread_mutex_unlock(&lock);
 }
 
+// Stores the microSD root directory used to confine file and stream requests.
 void sonixweb_set_card_root(const char *path) {
 	pthread_mutex_lock(&lock);
 	snprintf(card_root, sizeof(card_root), "%s", path ? path : "");
@@ -143,6 +153,7 @@ void sonixweb_set_card_root(const char *path) {
 	pthread_mutex_unlock(&lock);
 }
 
+// Resolves the active SQLite library.db path into out.
 static bool index_path(char *out, size_t out_size) {
 	pthread_mutex_lock(&lock);
 	snprintf(out, out_size, "%s", db_path);
@@ -161,6 +172,7 @@ static off_t g_db_size;
 static bool g_formats_cache_valid;
 static char g_formats_cache_json[1024];
 
+// Closes the cached read-only SQLite handle and resets cached metadata timestamps.
 static void db_cache_close(void) {
 	if (g_db) {
 		sqlite3_close(g_db);
@@ -206,6 +218,7 @@ static sqlite3 *db_get_readonly(void) {
 	return g_db;
 }
 
+// Reads the human-readable device name shown in /api/info and the web header.
 static void read_device_name(char *out, size_t out_size) {
 	FILE *f = fopen(NAME_PATH, "r");
 	if (f) {
@@ -222,6 +235,7 @@ static void read_device_name(char *out, size_t out_size) {
 	snprintf(out, out_size, "%s", DEFAULT_NAME);
 }
 
+// Looks up the current IPv4 address of the player Wi-Fi interface.
 static bool local_address(char *out, size_t out_size) {
 	wifi_status_t status;
 	wifi_get_status(&status);
@@ -261,11 +275,13 @@ typedef struct {
 	bool failed;
 } buf_t;
 
+// Frees heap memory owned by a dynamic response buffer.
 static void buf_free(buf_t *b) {
 	free(b->data);
 	memset(b, 0, sizeof(*b));
 }
 
+// Ensures buf_t has capacity for at least extra additional bytes.
 static bool buf_room(buf_t *b, size_t extra) {
 	if (b->failed) {
 		return false;
@@ -287,6 +303,7 @@ static bool buf_room(buf_t *b, size_t extra) {
 	return true;
 }
 
+// Appends n raw bytes to a dynamic response buffer.
 static void buf_add(buf_t *b, const char *s, size_t n) {
 	if (n == 0 || !buf_room(b, n)) {
 		return;
@@ -296,8 +313,10 @@ static void buf_add(buf_t *b, const char *s, size_t n) {
 	b->data[b->len] = '\0';
 }
 
+// Appends a null-terminated C string to a dynamic response buffer.
 static void buf_str(buf_t *b, const char *s) { buf_add(b, s, strlen(s)); }
 
+// Appends printf-formatted text to a dynamic response buffer.
 static void buf_fmt(buf_t *b, const char *fmt, ...) {
 	va_list ap;
 	va_start(ap, fmt);
@@ -312,6 +331,7 @@ static void buf_fmt(buf_t *b, const char *fmt, ...) {
 	b->len += (size_t)need;
 }
 
+// Appends a properly escaped JSON string literal (including quotes).
 static void buf_json_string(buf_t *b, const char *s) {
 	buf_str(b, "\"");
 	for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
@@ -333,6 +353,7 @@ static void buf_json_string(buf_t *b, const char *s) {
 	buf_str(b, "\"");
 }
 
+// Appends a "name":"value" JSON object field with optional leading comma.
 static void buf_json_field(buf_t *b, const char *name, const char *value, bool comma) {
 	buf_fmt(b, "\"%s\":", name);
 	buf_json_string(b, value);
@@ -364,6 +385,7 @@ typedef struct {
 
 static client_t clients[MAX_CLIENTS];
 
+// Closes a client socket/file handle and releases all pending send buffers.
 static void client_close(client_t *c) {
 	if (c->fd >= 0) {
 		close(c->fd);
@@ -376,6 +398,7 @@ static void client_close(client_t *c) {
 	c->fd = -1;
 }
 
+// Builds an HTTP/1.1 response header and optional body with CORS headers.
 static void reply_raw(client_t *c, const char *status, const char *type, const char *body, size_t body_len) {
 	buf_fmt(&c->out, "HTTP/1.1 %s\r\n", status);
 	buf_fmt(&c->out, "Content-Type: %s\r\n", type);
@@ -387,6 +410,7 @@ static void reply_raw(client_t *c, const char *status, const char *type, const c
 	}
 }
 
+// Sends a 200 OK JSON response and takes ownership of the dynamic buffer.
 static void reply_json(client_t *c, buf_t *json) {
 	buf_t head;
 	memset(&head, 0, sizeof(head));
@@ -404,6 +428,7 @@ static void reply_json(client_t *c, buf_t *json) {
 	buf_free(json);
 }
 
+// Sends a short plain-text/JSON error or status HTTP response.
 static void reply_status(client_t *c, const char *status, const char *msg) {
 	reply_raw(c, status, "text/plain; charset=utf-8", msg, strlen(msg));
 }
@@ -412,6 +437,7 @@ static void reply_status(client_t *c, const char *status, const char *msg) {
 // Query / header parsing
 // ---------------------------------------------------------------------------
 
+// Converts one ASCII hex digit to 0..15, or -1 if invalid.
 static int hex_val(char ch) {
 	if (ch >= '0' && ch <= '9') {
 		return ch - '0';
@@ -425,6 +451,7 @@ static int hex_val(char ch) {
 	return -1;
 }
 
+// Extracts and URL-decodes a single query string parameter by key.
 static bool query_value(const char *query, const char *key, char *out, size_t out_size) {
 	size_t key_len = strlen(key);
 	const char *at = query;
@@ -458,6 +485,7 @@ static bool query_value(const char *query, const char *key, char *out, size_t ou
 	return false;
 }
 
+// Performs a case-insensitive lookup of an HTTP request header value.
 static bool request_header(const char *request, const char *name, char *out, size_t out_size) {
 	size_t name_len = strlen(name);
 	const char *at = strchr(request, '\n');
@@ -493,6 +521,7 @@ static bool request_header(const char *request, const char *name, char *out, siz
 	return false;
 }
 
+// Resolves a requested path via realpath() and rejects escapes outside card_root.
 static bool resolve_under_card(const char *asked, char *real_out, size_t real_size, char *root_out, size_t root_size) {
 	char root[sizeof(card_root)];
 	pthread_mutex_lock(&lock);
@@ -555,6 +584,7 @@ static const char *art_mime_of(const unsigned char *data, size_t len) {
 // Routes
 // ---------------------------------------------------------------------------
 
+// Handles GET /api/info: returns device name, accent hex, track count, and port.
 static void route_info(client_t *c) {
 	uint32_t acc;
 	pthread_mutex_lock(&lock);
@@ -584,6 +614,7 @@ static void route_info(client_t *c) {
 	reply_json(c, &j);
 }
 
+// Parses an HTTP Range: bytes=... header for 206 Partial Content seeking.
 static int parse_byte_range(const char *range, long long total, long long *start, long long *end) {
 	if (!range || !range[0] || strncasecmp(range, "bytes=", 6) != 0) {
 		return 0;
@@ -633,6 +664,7 @@ static int parse_byte_range(const char *range, long long total, long long *start
 	return 1;
 }
 
+// Handles GET/HEAD /api/stream with Range/206/416, >2 GB offsets, and &download=1.
 static void route_stream(client_t *c, const char *query) {
 	char asked[SONIXWEB_PATH_MAX] = "";
 	if (!query_value(query, "path", asked, sizeof(asked)) || !asked[0]) {
@@ -714,6 +746,7 @@ static void route_stream(client_t *c, const char *query) {
 	}
 }
 
+// Parses optional &max=N thumbnail dimension clamp (0 means full original size).
 static int parse_max_side(const char *query) {
 	char text[16] = "";
 	if (!query_value(query, "max", text, sizeof(text)) || !text[0]) {
@@ -725,6 +758,7 @@ static int parse_max_side(const char *query) {
 	return max_side;
 }
 
+// Handles GET/HEAD /api/cover with optional JPEG resizing and ETag/304 caching.
 static void route_cover(client_t *c, const char *query) {
 	char asked[SONIXWEB_PATH_MAX] = "";
 	if (!query_value(query, "path", asked, sizeof(asked)) || !asked[0]) {
@@ -782,6 +816,7 @@ static void route_cover(client_t *c, const char *query) {
 	}
 }
 
+// Handles GET/HEAD /api/art (embedded/sidecar cover) with resizing and ETag/304.
 static void route_art(client_t *c, const char *query) {
 	char asked[SONIXWEB_PATH_MAX] = "";
 	if (!query_value(query, "path", asked, sizeof(asked)) || !asked[0]) {
@@ -829,6 +864,7 @@ static void route_art(client_t *c, const char *query) {
 	albumart_free(&art);
 }
 
+// Handles GET /api/lyrics: returns synced LRC or plain lyrics via lyrics_load().
 static void route_lyrics(client_t *c, const char *query) {
 	char asked[SONIXWEB_PATH_MAX] = "";
 	char title[SONIXWEB_TEXT_MAX] = "";
@@ -864,6 +900,7 @@ static void route_lyrics(client_t *c, const char *query) {
 	reply_json(c, &j);
 }
 
+// Parses and clamps offset/limit query parameters for paginated library endpoints.
 static void parse_paging(const char *query, int *offset_out, int *limit_out) {
 	char text[24] = "";
 	int offset = 0;
@@ -881,12 +918,14 @@ static void parse_paging(const char *query, int *offset_out, int *limit_out) {
 	*limit_out = limit;
 }
 
+// Binds a %query% pattern for case-insensitive SQLite LIKE filtering.
 static void bind_like(sqlite3_stmt *st, int idx, const char *q) {
 	char pat[SONIXWEB_TEXT_MAX + 4];
 	snprintf(pat, sizeof(pat), "%%%s%%", q);
 	sqlite3_bind_text(st, idx, pat, -1, SQLITE_TRANSIENT);
 }
 
+// Handles GET /api/tracks with search, album/artist/genre/ext/quality filters, sort, and paging.
 static void route_tracks(client_t *c, const char *query) {
 	int offset = 0, limit = WEB_PAGE_DEFAULT_LIMIT;
 	parse_paging(query, &offset, &limit);
@@ -1052,6 +1091,7 @@ static void route_tracks(client_t *c, const char *query) {
 	reply_json(c, &j);
 }
 
+// Handles GET /api/albums: paginated album summary with track counts and cover paths.
 static void route_albums(client_t *c, const char *query) {
 	int offset = 0, limit = WEB_PAGE_DEFAULT_LIMIT;
 	parse_paging(query, &offset, &limit);
@@ -1112,6 +1152,7 @@ static void route_albums(client_t *c, const char *query) {
 	reply_json(c, &j);
 }
 
+// Shared paginated SQLite GROUP BY handler for /api/artists and /api/genres.
 static void route_grouped(client_t *c, const char *query, const char *col, const char *key) {
 	int offset = 0, limit = WEB_PAGE_DEFAULT_LIMIT;
 	parse_paging(query, &offset, &limit);
@@ -1176,6 +1217,7 @@ static void route_grouped(client_t *c, const char *query, const char *col, const
 	reply_json(c, &j);
 }
 
+// Handles GET /api/formats: returns cached track counts per audio file extension.
 static void route_formats(client_t *c) {
 	sqlite3 *db = db_get_readonly();
 	if (db && g_formats_cache_valid && g_formats_cache_json[0]) {
@@ -1228,6 +1270,7 @@ static void route_formats(client_t *c) {
 	reply_json(c, &j);
 }
 
+// Handles POST /api/favourite: toggles a track in the player FAVOURITES SQLite table.
 static void route_favourite_toggle(client_t *c, const char *query) {
 	char asked[SONIXWEB_PATH_MAX] = "";
 	char name[SONIXWEB_TEXT_MAX] = "";
@@ -1286,6 +1329,7 @@ static void route_favourite_toggle(client_t *c, const char *query) {
 	reply_json(c, &j);
 }
 
+// Handles GET /api/favourites: lists all tracks stored in the FAVOURITES table.
 static void route_favourites(client_t *c) {
 	buf_t j;
 	memset(&j, 0, sizeof(j));
@@ -1314,6 +1358,7 @@ static void route_favourites(client_t *c) {
 	reply_json(c, &j);
 }
 
+// Handles GET /api/playlists: lists all M3U_* playlists with track counts.
 static void route_playlists(client_t *c) {
 	buf_t j;
 	memset(&j, 0, sizeof(j));
@@ -1349,6 +1394,7 @@ static void route_playlists(client_t *c) {
 	reply_json(c, &j);
 }
 
+// Handles GET /api/playlist?name=...: lists the tracks belonging to one playlist.
 static void route_playlist(client_t *c, const char *query) {
 	char name[300];
 	if (!query_value(query, "name", name, sizeof(name)) || !name[0] || strchr(name, '"')) {
@@ -1386,6 +1432,7 @@ static void route_playlist(client_t *c, const char *query) {
 	reply_json(c, &j);
 }
 
+// Handles GET /api/browse?path=...: lists folders and audio files under card_root.
 static void route_browse(client_t *c, const char *query) {
 	char asked[SONIXWEB_PATH_MAX] = "";
 	query_value(query, "path", asked, sizeof(asked));
@@ -1437,6 +1484,7 @@ static void route_browse(client_t *c, const char *query) {
 	reply_json(c, &j);
 }
 
+// Handles GET /api/scan: kicks off a background library scan via library_scan_start().
 static void route_scan(client_t *c) {
 	char root[sizeof(card_root)];
 	pthread_mutex_lock(&lock);
@@ -1451,6 +1499,7 @@ static void route_scan(client_t *c) {
 	reply_json(c, &j);
 }
 
+// Handles GET /manifest.json: serves the PWA web app manifest.
 static void route_manifest(client_t *c) {
 	static const char MANIFEST[] =
 		"{\"name\":\"SonixWeb\",\"short_name\":\"SonixWeb\","
@@ -1460,6 +1509,7 @@ static void route_manifest(client_t *c) {
 	reply_raw(c, "200 OK", "application/manifest+json; charset=utf-8", MANIFEST, sizeof(MANIFEST) - 1);
 }
 
+// Handles GET /icon.svg: serves the vector favicon and PWA app icon.
 static void route_icon_svg(client_t *c) {
 	static const char ICON_SVG[] =
 		"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 112 112\">"
@@ -1474,6 +1524,7 @@ static void route_icon_svg(client_t *c) {
 	reply_raw(c, "200 OK", "image/svg+xml", ICON_SVG, sizeof(ICON_SVG) - 1);
 }
 
+// Handles GET/HEAD /: serves the embedded single-file SonixWeb UI (sonixweb_web.h).
 static void route_root(client_t *c) {
 	size_t len = sizeof(SONIXWEB_PAGE) - 1;
 	buf_fmt(&c->out, "HTTP/1.1 200 OK\r\n");
@@ -1491,6 +1542,7 @@ static void route_root(client_t *c) {
 // HTTP dispatch & socket loop
 // ---------------------------------------------------------------------------
 
+// Parses the HTTP request line/method and dispatches to the matching route handler.
 static void serve_request(client_t *c) {
 	char line[REQUEST_MAX];
 	snprintf(line, sizeof(line), "%s", c->request);
@@ -1565,6 +1617,7 @@ static void serve_request(client_t *c) {
 	}
 }
 
+// Opens a non-blocking SO_REUSEADDR IPv4 TCP listener on the specified port.
 static int listen_on(int port) {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return -1;
@@ -1582,6 +1635,7 @@ static int listen_on(int port) {
 	return fd;
 }
 
+// Accepts an incoming browser connection into a free client slot.
 static void accept_client(int listener) {
 	struct sockaddr_in from;
 	socklen_t len = sizeof(from);
@@ -1615,6 +1669,7 @@ static void accept_client(int listener) {
 	pthread_mutex_unlock(&lock);
 }
 
+// Reads incoming HTTP request bytes non-blockingly and triggers request dispatch.
 static void read_client(client_t *c) {
 	ssize_t n = recv(c->fd, c->request + c->request_len, sizeof(c->request) - c->request_len - 1, 0);
 	if (n <= 0) {
@@ -1634,6 +1689,7 @@ static void read_client(client_t *c) {
 	serve_request(c);
 }
 
+// Streams queued response headers/body and file chunks across EAGAIN/EWOULDBLOCK.
 static void write_client(client_t *c) {
 	while (c->sent < c->out.len) {
 		ssize_t n = send(c->fd, c->out.data + c->sent, c->out.len - c->sent, MSG_NOSIGNAL);
@@ -1693,6 +1749,7 @@ static void write_client(client_t *c) {
 #define MDNS_TTL 120
 #define MDNS_ANNOUNCE_MS 30000
 
+// Opens the multicast UDP socket for sonixweb.local bound to the active wlan0 IP.
 static int mdns_open(const char *ip) {
 	struct in_addr if_addr;
 	if (!ip || !ip[0] || inet_pton(AF_INET, ip, &if_addr) != 1) return -1;
@@ -1729,6 +1786,7 @@ static int mdns_open(const char *ip) {
 	return fd;
 }
 
+// Checks whether an incoming mDNS query asks for sonixweb.local A/ANY records.
 static bool mdns_asks_for_sonixweb(const uint8_t *pkt, size_t len, uint16_t *tx_id, bool *want_unicast) {
 	if (len < 12) return false;
 	if (pkt[2] & 0x80) return false;
@@ -1765,6 +1823,7 @@ static bool mdns_asks_for_sonixweb(const uint8_t *pkt, size_t len, uint16_t *tx_
 	return false;
 }
 
+// Sends an mDNS A-record response mapping sonixweb.local to the player IP.
 static void mdns_send_a(int fd, const char *ip, uint16_t tx_id, const struct sockaddr_in *unicast_to) {
 	struct in_addr in;
 	if (fd < 0 || !ip || !ip[0] || inet_pton(AF_INET, ip, &in) != 1) return;
@@ -1977,6 +2036,7 @@ static void *sonixweb_worker(void *arg) {
 	return NULL;
 }
 
+// Starts the background SonixWeb server & mDNS worker thread.
 void sonixweb_init(void) {
 	if (worker_running) {
 		return;

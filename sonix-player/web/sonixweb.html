@@ -675,53 +675,66 @@ input[type=range]::-moz-range-thumb {
     tCur: $("t-cur"), tDur: $("t-dur"), vol: $("vol"), toast: $("toast")
   };
 
+  // Extracts the lowercase file extension (including leading dot) from a path.
   function extOf(p) { const i = p ? p.lastIndexOf(".") : -1; return i >= 0 ? p.slice(i).toLowerCase() : ""; }
+  // Returns true if the file format can be played directly in a browser.
   function isPlayable(p) { return !UNSUPPORTED_EXTS.has(extOf(p)); }
+  // Returns the filename portion of a full filesystem path.
   function baseName(p) { if (!p) return ""; const i = p.lastIndexOf("/"); return i >= 0 ? p.slice(i + 1) : p; }
+  // Formats seconds into M:SS or H:MM:SS for player timers.
   function fmtTime(sec) {
     sec = Math.max(0, Math.floor(sec || 0));
     const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
     const ss = s < 10 ? "0" + s : "" + s;
     return h > 0 ? h + ":" + (m < 10 ? "0" + m : m) + ":" + ss : m + ":" + ss;
   }
+  // Formats sample rate / bit depth / codec metadata badges.
   function fmtSpec(t) {
     const parts = [];
     if (t.bits) parts.push(t.bits + "b");
     if (t.sample_rate) parts.push((t.sample_rate / 1000).toFixed(t.sample_rate % 1000 === 0 ? 0 : 1) + "kHz");
     return parts.join("/");
   }
+  // Escapes HTML special characters to prevent XSS in rendered strings.
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
+  // Builds the /api/cover or /api/art URL with an optional thumbnail ?max= size.
   function coverUrl(c, p, maxSide) {
     const q = maxSide ? "&max=" + maxSide : "";
     if (c) return "/api/cover?path=" + encodeURIComponent(c) + q;
     if (p) return "/api/art?path=" + encodeURIComponent(p) + q;
     return "";
   }
+  // Builds the /api/stream URL for playback or attachment download.
   function streamUrl(p, dl) { return "/api/stream?path=" + encodeURIComponent(p) + (dl ? "&download=1" : ""); }
+  // Persists selected Formats tab extensions to localStorage.
   function saveExts() {
     localStorage.setItem("sw_exts", JSON.stringify([...state.selectedExts]));
     updateFilterBadges();
   }
+  // Updates the active filter count badge shown in the top toolbar.
   function updateFilterBadges() {
     const n = state.selectedExts.size;
     el.fmtJumpLabel.textContent = n ? `Formats (${n})` : "Formats";
     el.btnFmtJump.classList.toggle("active", n > 0);
     renderNav();
   }
+  // Shows a brief floating status notification at the bottom of the screen.
   function toast(msg) {
     el.toast.textContent = msg;
     el.toast.classList.add("show");
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => el.toast.classList.remove("show"), 2600);
   }
+  // Fetches a JSON endpoint and throws on non-2xx HTTP responses.
   async function api(url) {
     const r = await fetch(url);
     if (!r.ok) throw new Error(r.status + " " + r.statusText);
     return r.json();
   }
 
+  // Renders the left sidebar / mobile navigation items and active state.
   function renderNav() {
     const nFmt = state.selectedExts.size;
     let lastGroup = "";
@@ -747,6 +760,7 @@ input[type=range]::-moz-range-thumb {
     });
   }
 
+  // Builds a lazy-loaded cover thumbnail element with a music-note fallback.
   function makeArt(cover, path, cls) {
     const maxSide = cls === "card-art" ? 280 : 140;
     const url = coverUrl(cover, path, maxSide);
@@ -761,6 +775,7 @@ input[type=range]::-moz-range-thumb {
     return wrap;
   }
 
+  // Replaces the active queue with the given track list and starts at idx.
   function playList(tracks, idx) {
     if (!tracks || !tracks.length) return;
     const t = tracks[idx];
@@ -775,6 +790,7 @@ input[type=range]::-moz-range-thumb {
     startTrack(state.queue[state.queueIdx]);
   }
 
+  // Persists queue, current index, shuffle, and repeat state to localStorage.
   function saveQueue() {
     try {
       localStorage.setItem("sw_queue", JSON.stringify(state.queue.slice(0, 500)));
@@ -784,6 +800,7 @@ input[type=range]::-moz-range-thumb {
     } catch (_) {}
   }
 
+  // Prefetches the start of the upcoming track for smoother gapless-like transitions.
   function preloadNext() {
     if (!state.queue.length || state.shuffle) return;
     const nextIdx = (state.queueIdx + 1) % state.queue.length;
@@ -794,6 +811,7 @@ input[type=range]::-moz-range-thumb {
     }
   }
 
+  // Toggles a track favourite via POST /api/favourite and updates UI state.
   async function toggleFavourite(t) {
     if (!t || !t.path) return;
     try {
@@ -809,6 +827,7 @@ input[type=range]::-moz-range-thumb {
     }
   }
 
+  // Loads and plays a track, updates MediaSession, cover art, and preloads next.
   function startTrack(t) {
     if (!t) return;
     saveQueue();
@@ -839,6 +858,7 @@ input[type=range]::-moz-range-thumb {
     if (el.lyrVeil.classList.contains("open")) loadLyrics(t);
   }
 
+  // Fetches synced LRC or plain lyrics for the current track from /api/lyrics.
   async function loadLyrics(t) {
     if (!t || !t.path) {
       el.lyrTitle.textContent = "Lyrics";
@@ -867,6 +887,7 @@ input[type=range]::-moz-range-thumb {
     renderLyrics();
   }
 
+  // Renders lyrics lines into the modal/drawer with click-to-seek handlers.
   function renderLyrics() {
     if (!state.lyrics.lines.length) {
       el.lyrBody.innerHTML = `<div class="empty">No lyrics found for this track.<br><span style="font-size:12px">Supports embedded lyrics and sidecar .lrc / .txt files.</span></div>`;
@@ -886,6 +907,7 @@ input[type=range]::-moz-range-thumb {
     syncLyricsHighlight();
   }
 
+  // Highlights and auto-scrolls the active LRC line as audio progresses.
   function syncLyricsHighlight() {
     if (!state.lyrics.synced || !state.lyrics.lines.length || !el.lyrVeil.classList.contains("open")) return;
     const ms = Math.floor((audio.currentTime || 0) * 1000);
@@ -903,12 +925,14 @@ input[type=range]::-moz-range-thumb {
     }
   }
 
+  // Marks the currently playing track row in the visible list.
   function highlightPlaying() {
     const cur = state.queueIdx >= 0 ? state.queue[state.queueIdx] : null;
     const p = cur ? cur.path : "";
     document.querySelectorAll(".row[data-path]").forEach((r) => r.classList.toggle("playing", p && r.dataset.path === p));
   }
 
+  // Refreshes the player bar, full-screen Now Playing modal, and MediaSession.
   function updateNowPlaying() {
     const t = state.queueIdx >= 0 ? state.queue[state.queueIdx] : null;
     const isPlaying = !audio.paused && !audio.ended;
@@ -966,10 +990,12 @@ input[type=range]::-moz-range-thumb {
     }
   }
 
+  // Toggles play/pause on the HTML5 Audio element.
   function togglePlay() {
     if (!audio.src) { if (state.queue.length) startTrack(state.queue[0]); return; }
     if (audio.paused) audio.play().catch(() => {}); else audio.pause();
   }
+  // Advances to the next queued track (respecting shuffle/repeat/sleep timer).
   function nextTrack(auto) {
     if (auto && state.sleepEndOfTrack) {
       state.sleepEndOfTrack = false;
@@ -990,6 +1016,7 @@ input[type=range]::-moz-range-thumb {
     state.queueIdx = idx;
     startTrack(state.queue[idx]);
   }
+  // Restarts the current track or moves to the previous track in the queue.
   function prevTrack() {
     if (!state.queue.length) return;
     if (audio.currentTime > 4) { audio.currentTime = 0; return; }
@@ -997,6 +1024,7 @@ input[type=range]::-moz-range-thumb {
     startTrack(state.queue[state.queueIdx]);
   }
 
+  // Renders removable filter chips for active extension/quality/genre filters.
   function renderActiveChips() {
     const chips = [];
     if (state.quality) chips.push({ label: state.quality.toUpperCase(), clear: () => { state.quality = ""; el.quality.value = ""; } });
@@ -1028,6 +1056,7 @@ input[type=range]::-moz-range-thumb {
     return wrap;
   }
 
+  // Renders a track list with play/favourite/play-next/download row actions.
   function renderTracks(tracks, heading, meta, showPlayAll, showChips) {
     el.inner.innerHTML = "";
     const head = document.createElement("div");
@@ -1144,6 +1173,7 @@ input[type=range]::-moz-range-thumb {
     if (el.lyrVeil.classList.contains("open")) loadLyrics(t);
   }
 
+  // Fetches synced LRC or plain lyrics for the current track from /api/lyrics.
   async function loadLyrics(t) {
     if (!t || !t.path) {
       el.lyrTitle.textContent = "Lyrics";
@@ -1172,6 +1202,7 @@ input[type=range]::-moz-range-thumb {
     renderLyrics();
   }
 
+  // Renders lyrics lines into the modal/drawer with click-to-seek handlers.
   function renderLyrics() {
     if (!state.lyrics.lines.length) {
       el.lyrBody.innerHTML = `<div class="empty">No lyrics found for this track.<br><span style="font-size:12px">Supports embedded lyrics and sidecar .lrc / .txt files.</span></div>`;
@@ -1191,6 +1222,7 @@ input[type=range]::-moz-range-thumb {
     syncLyricsHighlight();
   }
 
+  // Highlights and auto-scrolls the active LRC line as audio progresses.
   function syncLyricsHighlight() {
     if (!state.lyrics.synced || !state.lyrics.lines.length || !el.lyrVeil.classList.contains("open")) return;
     const ms = Math.floor((audio.currentTime || 0) * 1000);
@@ -1208,6 +1240,7 @@ input[type=range]::-moz-range-thumb {
     }
   }
 
+  // Renders the infinite-scroll sentinel or pagination footer.
   function renderPager(total) {
     if (scrollObserver) { scrollObserver.disconnect(); scrollObserver = null; }
     state.totalItems = total;
@@ -1227,6 +1260,7 @@ input[type=range]::-moz-range-thumb {
     scrollObserver.observe(sent);
   }
 
+  // Loads a paginated track slice from /api/tracks using current filters.
   async function loadTracks(append) {
     el.toolbar.style.display = "block";
     el.sort.style.display = ""; el.sortDir.style.display = "";
@@ -1246,6 +1280,7 @@ input[type=range]::-moz-range-thumb {
     renderPager(data.total || 0);
   }
 
+  // Loads extension counts from /api/formats and renders the Formats checkbox tab.
   async function loadFormats() {
     el.toolbar.style.display = "none";
     try {
@@ -1315,6 +1350,7 @@ input[type=range]::-moz-range-thumb {
     el.inner.appendChild(buildGroup("Other & lossless archive", OTHER_FORMATS));
   }
 
+  // Loads and renders the paginated Albums grid from /api/albums.
   async function loadAlbums() {
     if (state.filter && state.filter.type === "album") return loadTracks();
     el.toolbar.style.display = "block";
@@ -1342,6 +1378,7 @@ input[type=range]::-moz-range-thumb {
     renderPager(data.total || 0);
   }
 
+  // Loads and renders the paginated Artists list from /api/artists.
   async function loadArtists() {
     if (state.filter && state.filter.type === "artist") return loadTracks();
     el.toolbar.style.display = "block";
@@ -1366,6 +1403,7 @@ input[type=range]::-moz-range-thumb {
     renderPager(data.total || 0);
   }
 
+  // Loads and renders playlists from /api/playlists.
   async function loadPlaylists() {
     el.toolbar.style.display = "none";
     if (state.filter && state.filter.type === "playlist") {
@@ -1389,6 +1427,7 @@ input[type=range]::-moz-range-thumb {
     else el.inner.appendChild(list);
   }
 
+  // Loads and renders starred tracks from /api/favourites.
   async function loadFavourites() {
     el.toolbar.style.display = "none";
     const data = await api("/api/favourites");
@@ -1396,6 +1435,7 @@ input[type=range]::-moz-range-thumb {
     renderTracks(tracks, "Favourites", `${tracks.length} tracks`, true, false);
   }
 
+  // Browses folders and audio files on the microSD card via /api/browse.
   async function loadFolders() {
     el.toolbar.style.display = "none";
     const qs = state.folderPath ? "?path=" + encodeURIComponent(state.folderPath) : "";
@@ -1448,6 +1488,7 @@ input[type=range]::-moz-range-thumb {
     if (el.lyrVeil.classList.contains("open")) loadLyrics(t);
   }
 
+  // Fetches synced LRC or plain lyrics for the current track from /api/lyrics.
   async function loadLyrics(t) {
     if (!t || !t.path) {
       el.lyrTitle.textContent = "Lyrics";
@@ -1476,6 +1517,7 @@ input[type=range]::-moz-range-thumb {
     renderLyrics();
   }
 
+  // Renders lyrics lines into the modal/drawer with click-to-seek handlers.
   function renderLyrics() {
     if (!state.lyrics.lines.length) {
       el.lyrBody.innerHTML = `<div class="empty">No lyrics found for this track.<br><span style="font-size:12px">Supports embedded lyrics and sidecar .lrc / .txt files.</span></div>`;
@@ -1495,6 +1537,7 @@ input[type=range]::-moz-range-thumb {
     syncLyricsHighlight();
   }
 
+  // Highlights and auto-scrolls the active LRC line as audio progresses.
   function syncLyricsHighlight() {
     if (!state.lyrics.synced || !state.lyrics.lines.length || !el.lyrVeil.classList.contains("open")) return;
     const ms = Math.floor((audio.currentTime || 0) * 1000);
@@ -1512,6 +1555,7 @@ input[type=range]::-moz-range-thumb {
     }
   }
 
+  // Renders the playback queue with reorder (up/down & drag-and-drop) controls.
   function loadQueue() {
     el.toolbar.style.display = "none";
     el.inner.innerHTML = "";
@@ -1583,6 +1627,7 @@ input[type=range]::-moz-range-thumb {
     el.inner.appendChild(list);
   }
 
+  // Dispatches data loading for the currently selected sidebar view.
   async function loadView(append) {
     if (!append) el.inner.innerHTML = `<div class="empty">Loading…</div>`;
     try {
@@ -1599,6 +1644,7 @@ input[type=range]::-moz-range-thumb {
     }
   }
 
+  // Bootstraps device info, accent colour, filters, queue, and initial view.
   async function init() {
     updateFilterBadges();
     el.btnPlay.onclick = togglePlay;
