@@ -3980,6 +3980,15 @@ static void play_file(const char *filepath) {
 	release_external_output();
 	if (!wait_for_yielding_output()) {
 		fprintf(stderr, "audio: the yielding source did not release the output\n");
+		pthread_mutex_lock(&audio_mutex);
+		// Don't cancel a track queued while we waited.
+		if (!play_request) {
+			audio_command = AUDIO_CMD_STOP;
+			playback_status = AUDIO_STATUS_STOPPED;
+			seek_request = false;
+			seek_target_secs = -1.0;
+		}
+		pthread_mutex_unlock(&audio_mutex);
 		return;
 	}
 	auto_set_output();
@@ -4641,6 +4650,7 @@ static bool external_open_locked(void) {
 		if (err < 0) {
 			fprintf(stderr, "audio: cannot make the yielding PCM non-blocking: %s\n", snd_strerror(err));
 			snd_pcm_close(pcm);
+			pcm_device_open = false;
 			return false;
 		}
 	}
