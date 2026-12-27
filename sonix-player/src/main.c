@@ -47,6 +47,7 @@
 #include "src/system/gearboy/gbdb.h"
 #include "src/system/gearboy/gearboy.h"
 #include "src/system/remote/sonixlink.h"
+#include "src/system/remote/sonixweb.h"
 #include "src/system/core/panel.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/podcastcache.h"
@@ -2149,6 +2150,7 @@ int main(int argc, char **argv) {
 		library_open(db_path);
 		// The same file the app downloads: one index, served as it is.
 		sonixlink_set_db_path(db_path);
+		sonixweb_set_db_path(db_path);
 
 		// The thumbnails the player has already made for its own lists: the app
 		// downloads that same file rather than having a second one built for it.
@@ -2214,6 +2216,7 @@ int main(int argc, char **argv) {
 	// Its worker starts here but stays idle: no socket is opened until the
 	// switch is on, which the same config read decides.
 	sonixlink_init();
+	sonixweb_init();
 
 	// The sleep timers, as they were left. Before the interface: the music,
 	// audiobook and podcast pages read their switch and their wheels while
