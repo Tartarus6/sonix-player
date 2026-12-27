@@ -2654,6 +2654,8 @@ static void seek_flush(snd_pcm_t *pcm, bool already_dropped) {
 // while it checks the playback state, so wait without holding audio_mutex.
 static bool resume_output_ready(void) {
 	pthread_mutex_unlock(&audio_mutex);
+	// Like a new track, ask for the output before waiting on the writer's lock.
+	release_external_output();
 	bool ready = wait_for_yielding_output();
 	pthread_mutex_lock(&audio_mutex);
 	if (play_request || audio_command != AUDIO_CMD_PLAY || seek_request) {
