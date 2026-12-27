@@ -241,10 +241,11 @@ bool audio_external_begin(int sample_rate, int channels, int bits);
 // keep the pace of 59.73 frames per second.
 bool audio_external_begin_latency(int sample_rate, int channels, int bits, int buffer_ms);
 
-// Like audio_external_begin_latency(), but gives up the output on request.
-// If another source won't release the output, this returns false. After
-// opening, check audio_external_wanted() between writes and call
-// audio_external_end() if it returns true.
+// begin_latency() for a source that gives the output up to anyone: the
+// metronome. It does not share a PCM another source holds (that one is asked
+// back first, and false comes back if it is not), and a later begin() from any
+// other source sets audio_external_wanted() and waits for it to end before
+// opening its own.
 bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int buffer_ms);
 int audio_external_write(const void *frames, int count);
 void audio_external_end(void);
