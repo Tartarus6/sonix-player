@@ -4666,9 +4666,8 @@ static bool cue_claims(const char *path) {
 }
 
 // Raised whenever what a sheet is taken to cut up changes: a row written under
-// another version is not believed, and its sheet is parsed again. Version 1: a
-// sheet over files split one per track claims none of them.
-#define CUE_STATE_VERSION 1
+// another version is not believed, and its sheet is parsed again.
+#define CUE_STATE_VERSION 2
 
 // What CUE_STATE remembers of a sheet: the audio file it cuts up, valid for as
 // long as the sheet keeps the modification time and size it had. Only sheets
