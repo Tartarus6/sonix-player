@@ -207,6 +207,7 @@ bool audio_output_is_bluetooth(void);
 // to put out, which is exactly what the stock firmware does with them.
 //
 // Stop local playback before calling begin(): one PCM takes one writer.
+// Only the thread that opened the stream can write to it or close it.
 // Frames are interleaved in the format `bits` asked for, and `count` is frames,
 // not bytes -- AirPlay hands over 32-bit stereo, so a frame is eight bytes.
 // ---------------------------------------------------------------------------
