@@ -102,8 +102,8 @@ int64_t swvolume_coefficient(int percent) {
 // Bluetooth is asked first and separately: usbaudio_poll() gives up as soon as
 // Bluetooth is playing, so a USB card that was in use keeps saying so while the
 // sound is going over the air.
-// Publish the USB override and its Q31 gain together. Zero means mute;
-// the unset value is outside the valid gain range (zero to unity).
+// Zero means mute. UINT32_MAX is above the largest gain, so it can mean
+// no override without a separate flag that playback has to read.
 #define USB_GAIN_UNITY UINT32_C(2147483648)
 #define USB_GAIN_UNSET UINT32_MAX
 static _Atomic(uint32_t) usb_gain_q31 = USB_GAIN_UNSET;
