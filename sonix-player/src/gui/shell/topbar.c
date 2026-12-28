@@ -732,6 +732,12 @@ void topbar_set_clock_position(int pos) {
 	}
 	lv_obj_set_hidden(clock_label, false);
 
+	// Where it is now has to be repainted before it moves. lv_obj_set_parent()
+	// only invalidates the clock afterwards, clipped to its new parent: from
+	// the centre to the left group, the digits past that group's edge would be
+	// left on the bar until something else redrew it.
+	lv_obj_invalidate(clock_label);
+
 	if (pos == TOPBAR_CLOCK_LEFT) {
 		lv_obj_set_parent(clock_label, container_left);
 		lv_obj_move_to_index(clock_label, 0); // before the volume number
