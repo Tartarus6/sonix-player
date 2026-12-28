@@ -445,3 +445,14 @@ int lyrics_line_at(const lyrics_t *lyrics, int32_t ms) {
 	}
 	return lo;
 }
+
+int lyrics_line_first(const lyrics_t *lyrics, int line) {
+	if (!lyrics || line <= 0 || line >= lyrics->count) {
+		return line;
+	}
+	int32_t ms = lyrics->lines[line].ms;
+	while (line > 0 && lyrics->lines[line - 1].ms == ms) {
+		line--;
+	}
+	return line;
+}

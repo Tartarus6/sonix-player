@@ -40,4 +40,10 @@ void lyrics_free(lyrics_t *lyrics);
 // come. -1 before the first line, and for untimed lyrics.
 int lyrics_line_at(const lyrics_t *lyrics, int32_t ms);
 
+// The first of the lines sung at the same time as `line`, which is `line`
+// itself when it has its time to itself. A bilingual file gives the words and
+// their translation the same stamp, one line under the other, and the two are
+// sung together; lyrics_line_at() returns the last of them.
+int lyrics_line_first(const lyrics_t *lyrics, int line);
+
 #endif /* LYRICS_H */

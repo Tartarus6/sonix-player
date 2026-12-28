@@ -1378,7 +1378,8 @@ static lyrics_t lyrics_cur;
 static bool lyrics_loaded;		   // lyrics_cur belongs to lyrics_path, found or not
 static char lyrics_path[1024];	   // the file the view is for
 static unsigned lyrics_generation; // stale answers from the loader are dropped
-static int lyrics_lit = -1;		   // the line drawn as being sung
+static int lyrics_lit = -1;		   // the line drawn as being sung, the last of its time
+static int lyrics_lit_first = -1;  // ...and the first: the same line, or the words over its translation
 static uint32_t lyrics_user_until; // no following until then: a finger is reading
 static bool lyrics_centred;		   // the lit line is where it belongs
 static lv_image_dsc_t lyrics_mask;
@@ -1450,6 +1451,7 @@ static void lyrics_fill(void) {
 	lv_obj_clean(lyrics_view);
 	lyrics_pad();
 	lyrics_lit = -1;
+	lyrics_lit_first = -1;
 	lyrics_user_until = 0;
 	lyrics_centred = false;
 	lv_anim_delete(lyrics_view, lyrics_scroll_exec);
@@ -1564,16 +1566,19 @@ static void lyrics_request(const device_state_t *state) {
 	}
 }
 
-// Brings `label` to the middle of the column, always in the same short time
+// Brings the lines from `top` to `bottom` (one line, or the words and their
+// translation) to the middle of the column, always in the same short time
 // whatever the distance, so the words step up like a typewriter's paper.
-static void lyrics_centre(lv_obj_t *label) {
+static void lyrics_centre(lv_obj_t *top, lv_obj_t *bottom) {
 	lv_obj_update_layout(lyrics_view);
-	lv_area_t line_area;
+	lv_area_t top_area;
+	lv_area_t bottom_area;
 	lv_area_t view_area;
-	lv_obj_get_coords(label, &line_area);
+	lv_obj_get_coords(top, &top_area);
+	lv_obj_get_coords(bottom, &bottom_area);
 	lv_obj_get_coords(lyrics_view, &view_area);
 	int32_t from = lv_obj_get_scroll_y(lyrics_view);
-	int32_t to = from + (line_area.y1 + line_area.y2) / 2 - (view_area.y1 + view_area.y2) / 2;
+	int32_t to = from + (top_area.y1 + bottom_area.y2) / 2 - (view_area.y1 + view_area.y2) / 2;
 	if (to < 0) {
 		to = 0;
 	}
@@ -1606,9 +1611,18 @@ static void lyrics_paint_line(int index, bool lit) {
 	lv_obj_set_style_text_opa(label, lit ? LV_OPA_COVER : LYRICS_DIM_OPA, 0);
 }
 
-static void lyrics_repaint_lit(void) { lyrics_paint_line(lyrics_lit, true); }
+// The lines from `first` to `last`, lit or not: every line of one time.
+static void lyrics_paint_lines(int first, int last, bool lit) {
+	for (int i = first; i >= 0 && i <= last; i++) {
+		lyrics_paint_line(i, lit);
+	}
+}
 
-// The line being sung, lit and held in the middle of the column. Once a
+static void lyrics_repaint_lit(void) { lyrics_paint_lines(lyrics_lit_first, lyrics_lit, true); }
+
+// The line being sung, lit and held in the middle of the column: every line
+// of its time, so the words of a bilingual file light up with their
+// translation. Once a
 // finger has scrolled the words, the column comes back to it a few seconds
 // after the finger stops -- or, with the music paused, once it plays again:
 // until then the words stay where the finger left them.
@@ -1628,9 +1642,10 @@ static void lyrics_follow(double seconds) {
 	}
 	int line = lyrics_line_at(&lyrics_cur, ms);
 	if (line != lyrics_lit) {
-		lyrics_paint_line(lyrics_lit, false);
+		lyrics_paint_lines(lyrics_lit_first, lyrics_lit, false);
 		lyrics_lit = line;
-		lyrics_paint_line(line, true);
+		lyrics_lit_first = lyrics_line_first(&lyrics_cur, line);
+		lyrics_paint_lines(lyrics_lit_first, line, true);
 		lyrics_centred = false;
 	}
 
@@ -1644,9 +1659,10 @@ static void lyrics_follow(double seconds) {
 	lyrics_user_until = 0;
 	lyrics_centred = true;
 	if (line >= 0 && line < (int)lv_obj_get_child_count(lyrics_view)) {
-		lyrics_centre(lv_obj_get_child(lyrics_view, line));
+		lyrics_centre(lv_obj_get_child(lyrics_view, lyrics_lit_first), lv_obj_get_child(lyrics_view, line));
 	} else {
-		lyrics_centre(lv_obj_get_child(lyrics_view, 0));
+		lv_obj_t *first = lv_obj_get_child(lyrics_view, 0);
+		lyrics_centre(first, first);
 	}
 }
 
