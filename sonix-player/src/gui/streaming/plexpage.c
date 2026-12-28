@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
@@ -17,7 +18,9 @@
 #include "src/gui/shell/toast.h"
 #include "src/gui/streaming/qobuzart.h"
 #include "src/system/core/utils.h"
+#include "src/system/decode/growfile.h"
 #include "src/system/playback/device_state.h"
+#include "src/system/playback/playlist.h"
 #include "src/system/streaming/plex.h"
 #include "src/system/streaming/plexcache.h"
 #include "src/system/streaming/streamturn.h"
@@ -32,7 +35,7 @@
 #define PLEX_ORANGE lv_color_make(235, 134, 52)
 #define PLEX_RED lv_color_make(224, 72, 62)
 
-#define PLEX_PAGE_LIMIT 30
+#define PLEX_PAGE_LIMIT 60
 #define PLEX_MAX_HELD 80
 #define PLEX_RECENT_MAX 8
 #define PLEX_SERVER_MAX 8
@@ -134,6 +137,7 @@ typedef enum {
 	JOB_MOOD_TRACKS,
 	JOB_SAVE_ALBUM_OFFLINE,
 	JOB_RATE_TRACK,
+	JOB_PREPARE_TRACK,
 	JOB_PLAY_TRACK,
 } job_kind_t;
 
@@ -198,8 +202,10 @@ static list_kind_t cur_list_kind;
 static job_kind_t cur_list_job;
 static char cur_list_id[PLEX_ID_MAX];
 static char cur_list_text[256];
+static int cur_list_offset;
 static int cur_list_count;
 static bool cur_list_more;
+static char pending_prepare_path[512];
 
 // Forward declarations
 static void job_done_async(void *user);
@@ -209,6 +215,7 @@ static void render_list(void);
 static void render_recent_carousel(void);
 static void open_login_flow(void);
 static void open_picker_servers(void);
+static void open_picker_libraries(void);
 static void open_section(job_kind_t kind, list_kind_t lkind, const char *title);
 
 // ---------------------------------------------------------------------------
@@ -383,105 +390,64 @@ static void *worker_thread(void *arg) {
 			count = res_recent_count;
 			break;
 		case JOB_RECENT_PLAYED: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_recently_played(j.offset, res_tracks + j.offset, cap);
+			count = plex_recently_played(j.offset, res_tracks, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_ALL_TRACKS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_all_tracks(j.offset, res_tracks + j.offset, cap);
+			count = plex_all_tracks(j.offset, res_tracks, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_ALBUMS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_albums(j.offset, res_albums + j.offset, cap);
+			count = plex_albums(j.offset, res_albums, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_ARTISTS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_artists(j.offset, res_artists + j.offset, cap);
+			count = plex_artists(j.offset, res_artists, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_PLAYLISTS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_playlists(j.offset, res_playlists + j.offset, cap);
+			count = plex_playlists(j.offset, res_playlists, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_ALBUM_TRACKS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_album_tracks(j.id, j.offset, res_tracks + j.offset, cap);
+			count = plex_album_tracks(j.id, j.offset, res_tracks, PLEX_MAX_HELD);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_ARTIST_ALBUMS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_artist_albums(j.id, j.offset, res_albums + j.offset, cap);
+			count = plex_artist_albums(j.id, j.offset, res_albums, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_PLAYLIST_TRACKS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_playlist_tracks(j.id, j.offset, res_tracks + j.offset, cap);
+			count = plex_playlist_tracks(j.id, j.offset, res_tracks, PLEX_MAX_HELD);
 			ok = (count >= 0);
 			break;
 		}
 		case JOB_SEARCH_TRACKS:
-			count = plex_search_tracks(j.text, j.offset, res_tracks + j.offset,
-									   (PLEX_MAX_HELD - j.offset < PLEX_PAGE_LIMIT) ? (PLEX_MAX_HELD - j.offset)
-																					: PLEX_PAGE_LIMIT);
+			count = plex_search_tracks(j.text, j.offset, res_tracks, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		case JOB_SEARCH_ALBUMS:
-			count = plex_search_albums(j.text, j.offset, res_albums + j.offset,
-									   (PLEX_MAX_HELD - j.offset < PLEX_PAGE_LIMIT) ? (PLEX_MAX_HELD - j.offset)
-																					: PLEX_PAGE_LIMIT);
+			count = plex_search_albums(j.text, j.offset, res_albums, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		case JOB_SEARCH_ARTISTS:
-			count = plex_search_artists(j.text, j.offset, res_artists + j.offset,
-										(PLEX_MAX_HELD - j.offset < PLEX_PAGE_LIMIT) ? (PLEX_MAX_HELD - j.offset)
-																					 : PLEX_PAGE_LIMIT);
+			count = plex_search_artists(j.text, j.offset, res_artists, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		case JOB_LIBRARY_RADIO:
-			count = plex_library_radio(res_tracks, PLEX_PAGE_LIMIT);
+			// Pull a full 80-track random batch from the active library.
+			count = plex_library_radio(res_tracks, PLEX_MAX_HELD);
 			ok = (count >= 0);
 			break;
 		case JOB_TOP_TRACKS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_top_tracks(j.offset, res_tracks + j.offset, cap);
+			count = plex_top_tracks(j.offset, res_tracks, PLEX_PAGE_LIMIT);
 			ok = (count >= 0);
 			break;
 		}
@@ -490,11 +456,7 @@ static void *worker_thread(void *arg) {
 			ok = (count >= 0);
 			break;
 		case JOB_GENRE_TRACKS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_genre_tracks(j.id, j.offset, res_tracks + j.offset, cap);
+			count = plex_genre_tracks(j.id, j.offset, res_tracks, PLEX_MAX_HELD);
 			ok = (count >= 0);
 			break;
 		}
@@ -503,11 +465,7 @@ static void *worker_thread(void *arg) {
 			ok = (count >= 0);
 			break;
 		case JOB_MOOD_TRACKS: {
-			int cap = PLEX_MAX_HELD - j.offset;
-			if (cap > PLEX_PAGE_LIMIT) {
-				cap = PLEX_PAGE_LIMIT;
-			}
-			count = plex_mood_tracks(j.id, j.offset, res_tracks + j.offset, cap);
+			count = plex_mood_tracks(j.id, j.offset, res_tracks, PLEX_MAX_HELD);
 			ok = (count >= 0);
 			break;
 		}
@@ -537,6 +495,36 @@ static void *worker_thread(void *arg) {
 		case JOB_RATE_TRACK:
 			ok = plex_rate_track(j.id, j.index);
 			break;
+		case JOB_PREPARE_TRACK: {
+			plex_track_t dummy;
+			memset(&dummy, 0, sizeof(dummy));
+			snprintf(dummy.id, sizeof(dummy.id), "%s", j.id);
+			for (int i = 0; i < last_queue_count; i++) {
+				if (strcmp(last_queue_tracks[i].id, j.id) == 0) {
+					dummy = last_queue_tracks[i];
+					break;
+				}
+			}
+			if (!growfile_is_growing(pending_prepare_path) && !plexcache_find(j.id, play_path, sizeof(play_path))) {
+				plexcache_set_network_wanted(true);
+				plex_stream_t st;
+				if (plex_resolve_stream(&dummy, &st)) {
+					ok = plexcache_start(j.id, &st, play_path, sizeof(play_path));
+					if (ok) {
+						plexcache_write_sidecars(j.id, st.mime, dummy.title, dummy.artist, dummy.album,
+												 dummy.track_number, dummy.thumb);
+					} else {
+						snprintf(err, sizeof(err), "%s", plexcache_last_error());
+					}
+				} else {
+					snprintf(err, sizeof(err), "%s", plex_last_error());
+				}
+				plexcache_set_network_wanted(false);
+			} else {
+				ok = true;
+			}
+			break;
+		}
 		case JOB_PLAY_TRACK: {
 			if (j.index >= 0 && j.index < cur_list_count) {
 				plex_track_t *tr = &res_tracks[j.index];
@@ -615,12 +603,29 @@ static void start_job(const job_t *j) {
 // Queue prepare callback (called when skipping to next queued Plex track)
 // ---------------------------------------------------------------------------
 
+// Non-blocking queue prepare callback.
+// CRITICAL CONTRACT (device_state.c): returning `true` allows playback to
+// proceed; returning `false` cancels playback.
+// - For non-Plex (SD card) tracks, ALWAYS return `true` (and abandon any
+//   background Plex download so the SD card plays cleanly).
+// - For uncached Plex tracks, NEVER block the LVGL GUI thread — dispatch
+//   JOB_PREPARE_TRACK to the background worker and return `false`.
 bool plexpage_prepare_track(const char *path) {
 	if (!plexcache_owns(path)) {
-		return false;
+		plexcache_abandon_all();
+		return true;
+	}
+	// Playable immediately if actively streaming, already indexed, or non-empty on disk.
+	if (growfile_is_growing(path)) {
+		return true;
+	}
+	struct stat st;
+	if (stat(path, &st) == 0 && st.st_size > 0) {
+		return true;
 	}
 	char id[PLEX_ID_MAX];
 	if (!plexcache_id_from_path(path, id, sizeof(id))) {
+		device_state_stop();
 		return false;
 	}
 	char existing[512];
@@ -628,25 +633,18 @@ bool plexpage_prepare_track(const char *path) {
 		return true;
 	}
 
-	plex_track_t dummy;
-	memset(&dummy, 0, sizeof(dummy));
-	snprintf(dummy.id, sizeof(dummy.id), "%s", id);
+	// Stop whatever was previously playing (e.g., SD card track) so switching
+	// from SD card -> Plex always stops the old track immediately.
+	device_state_stop();
+	snprintf(pending_prepare_path, sizeof(pending_prepare_path), "%s", path);
+	toast_busy("Buffering Plex track...");
 
-	for (int i = 0; i < last_queue_count; i++) {
-		if (strcmp(last_queue_tracks[i].id, id) == 0) {
-			dummy = last_queue_tracks[i];
-			break;
-		}
-	}
-
-	plexcache_set_network_wanted(true);
-	plex_stream_t st;
-	bool ok = false;
-	if (plex_resolve_stream(&dummy, &st)) {
-		ok = plexcache_start(id, &st, existing, sizeof(existing));
-	}
-	plexcache_set_network_wanted(false);
-	return ok;
+	job_t j;
+	memset(&j, 0, sizeof(j));
+	j.kind = JOB_PREPARE_TRACK;
+	snprintf(j.id, sizeof(j.id), "%s", id);
+	start_job(&j);
+	return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -932,15 +930,31 @@ static void playlist_row_cb(lv_event_t *e) {
 	start_job(&j);
 }
 
-static void load_more_cb(lv_event_t *e) {
-	(void)e;
+static void load_page_offset(int new_offset) {
+	if (new_offset < 0) {
+		new_offset = 0;
+	}
+	cur_list_offset = new_offset;
+	lv_label_set_text(list_status, "Loading...");
+	lv_obj_set_hidden(list_status, false);
+	lv_obj_clean(list_scroll);
 	job_t j;
 	memset(&j, 0, sizeof(j));
 	j.kind = cur_list_job;
 	snprintf(j.id, sizeof(j.id), "%s", cur_list_id);
 	snprintf(j.text, sizeof(j.text), "%s", cur_list_text);
-	j.offset = cur_list_count;
+	j.offset = new_offset;
 	start_job(&j);
+}
+
+static void prev_page_cb(lv_event_t *e) {
+	(void)e;
+	load_page_offset(cur_list_offset - PLEX_PAGE_LIMIT);
+}
+
+static void load_more_cb(lv_event_t *e) {
+	(void)e;
+	load_page_offset(cur_list_offset + PLEX_PAGE_LIMIT);
 }
 
 static void open_section(job_kind_t kind, list_kind_t lkind, const char *title) {
@@ -948,6 +962,7 @@ static void open_section(job_kind_t kind, list_kind_t lkind, const char *title) 
 	cur_list_job = kind;
 	cur_list_id[0] = '\0';
 	snprintf(cur_list_text, sizeof(cur_list_text), "%s", title);
+	cur_list_offset = 0;
 	cur_list_count = 0;
 	cur_list_more = false;
 
@@ -1009,6 +1024,15 @@ static void hub_quality_cb(lv_event_t *e) {
 static void hub_picker_cb(lv_event_t *e) {
 	(void)e;
 	open_picker_servers();
+}
+
+static void hub_change_library_cb(lv_event_t *e) {
+	(void)e;
+	if (plex_has_server()) {
+		open_picker_libraries();
+	} else {
+		open_picker_servers();
+	}
 }
 
 static void hub_clear_cache_cb(lv_event_t *e) {
@@ -1174,6 +1198,21 @@ static void open_picker_servers_ex(bool replace_history) {
 }
 
 static void open_picker_servers(void) { open_picker_servers_ex(false); }
+
+// Opens the Music Library picker directly for the currently selected server
+// (without having to re-pick the server first).
+static void open_picker_libraries(void) {
+	lv_label_set_text(picker_title, "Change Library");
+	lv_label_set_text(picker_status, "Loading libraries...");
+	lv_obj_set_hidden(picker_status, false);
+	lv_obj_clean(picker_list);
+	switch_screen(picker_screen);
+
+	job_t j;
+	memset(&j, 0, sizeof(j));
+	j.kind = JOB_FETCH_LIBS;
+	start_job(&j);
+}
 
 static void login_screen_unloaded_cb(lv_event_t *e) {
 	(void)e;
@@ -1672,21 +1711,45 @@ static void render_list(void) {
 		}
 	}
 
-	if (cur_list_more && cur_list_count < PLEX_MAX_HELD) {
-		lv_obj_t *more = lv_button_create(list_scroll);
-		lv_obj_set_size(more, row_w, 46);
-		lv_obj_set_style_bg_color(more, plex_tint_bg(), 0);
-		lv_obj_set_style_border_width(more, 1, 0);
-		lv_obj_set_style_border_color(more, plex_card_border(), 0);
-		lv_obj_set_style_radius(more, 12, 0);
-		lv_obj_set_style_shadow_width(more, 0, 0);
-		lv_obj_add_event_cb(more, load_more_cb, LV_EVENT_CLICKED, NULL);
+	if (cur_list_offset > 0 || cur_list_more) {
+		lv_obj_t *nav = lv_obj_create(list_scroll);
+		lv_obj_remove_style_all(nav);
+		lv_obj_set_size(nav, row_w, 48);
+		lv_obj_set_flex_flow(nav, LV_FLEX_FLOW_ROW);
+		lv_obj_set_flex_align(nav, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+		lv_obj_set_style_pad_column(nav, 10, 0);
 
-		lv_obj_t *ml = lv_label_create(more);
-		lv_label_set_text(ml, "Load more");
-		lv_obj_set_style_text_font(ml, &font_ui_16, 0);
-		lv_obj_set_style_text_color(ml, PLEX_GOLD, 0);
-		lv_obj_center(ml);
+		int half_w = (row_w - 10) / 2;
+		if (cur_list_offset > 0) {
+			lv_obj_t *prev = lv_button_create(nav);
+			lv_obj_set_size(prev, cur_list_more ? half_w : row_w, 44);
+			lv_obj_set_style_bg_color(prev, plex_tint_bg(), 0);
+			lv_obj_set_style_border_width(prev, 1, 0);
+			lv_obj_set_style_border_color(prev, plex_card_border(), 0);
+			lv_obj_set_style_radius(prev, 12, 0);
+			lv_obj_set_style_shadow_width(prev, 0, 0);
+			lv_obj_add_event_cb(prev, prev_page_cb, LV_EVENT_CLICKED, NULL);
+			lv_obj_t *pl = lv_label_create(prev);
+			lv_label_set_text(pl, "Previous");
+			lv_obj_set_style_text_font(pl, &font_ui_16, 0);
+			lv_obj_set_style_text_color(pl, PLEX_GOLD, 0);
+			lv_obj_center(pl);
+		}
+		if (cur_list_more) {
+			lv_obj_t *next = lv_button_create(nav);
+			lv_obj_set_size(next, cur_list_offset > 0 ? half_w : row_w, 44);
+			lv_obj_set_style_bg_color(next, plex_tint_bg(), 0);
+			lv_obj_set_style_border_width(next, 1, 0);
+			lv_obj_set_style_border_color(next, plex_card_border(), 0);
+			lv_obj_set_style_radius(next, 12, 0);
+			lv_obj_set_style_shadow_width(next, 0, 0);
+			lv_obj_add_event_cb(next, load_more_cb, LV_EVENT_CLICKED, NULL);
+			lv_obj_t *nl = lv_label_create(next);
+			lv_label_set_text(nl, "Next Page");
+			lv_obj_set_style_text_font(nl, &font_ui_16, 0);
+			lv_obj_set_style_text_color(nl, PLEX_GOLD, 0);
+			lv_obj_center(nl);
+		}
 	}
 }
 
@@ -1857,14 +1920,27 @@ static void job_done_async(void *user) {
 			lv_obj_set_hidden(list_status, false);
 			break;
 		}
-		if (offset == 0) {
-			cur_list_count = count;
-		} else {
-			cur_list_count = offset + count;
-		}
+		cur_list_offset = offset;
+		cur_list_count = count;
 		cur_list_more = (kind != JOB_LIBRARY_RADIO && kind != JOB_GENRES && kind != JOB_MOODS &&
-						 count >= PLEX_PAGE_LIMIT);
+						 kind != JOB_ALBUM_TRACKS && kind != JOB_PLAYLIST_TRACKS && count >= PLEX_PAGE_LIMIT);
 		render_list();
+		break;
+
+	case JOB_PREPARE_TRACK:
+		toast_busy_end();
+		if (!ok) {
+			toast_error(err[0] ? err : "Failed to buffer Plex track");
+			break;
+		}
+		if (pending_prepare_path[0]) {
+			int cur = playlist_current_index();
+			if (cur >= 0) {
+				device_state_play_queue_index(cur);
+				player_refresh_now_playing();
+			}
+			pending_prepare_path[0] = '\0';
+		}
 		break;
 
 	case JOB_SAVE_ALBUM_OFFLINE:
@@ -2057,7 +2133,7 @@ void plexpage_init(gui_config_t *cfg) {
 	lv_obj_set_flex_align(srv_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_pad_column(srv_card, 10, 0);
 	lv_obj_add_flag(srv_card, LV_OBJ_FLAG_CLICKABLE);
-	lv_obj_add_event_cb(srv_card, hub_picker_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(srv_card, hub_change_library_cb, LV_EVENT_CLICKED, NULL);
 
 	lv_obj_t *srv_txt = lv_obj_create(srv_card);
 	lv_obj_remove_style_all(srv_txt);
@@ -2182,7 +2258,8 @@ void plexpage_init(gui_config_t *cfg) {
 	// Settings
 	settingsrow_heading(hub_scroll, "Preferences");
 	settingsrow_add(hub_scroll, "Audio Quality", &hub_quality_val, hub_quality_cb, NULL);
-	settingsrow_add(hub_scroll, "Server & Library", &hub_server_val, hub_picker_cb, NULL);
+	settingsrow_action(hub_scroll, "Change Library", hub_change_library_cb, NULL);
+	settingsrow_add(hub_scroll, "Change Server", &hub_server_val, hub_picker_cb, NULL);
 	settingsrow_action(hub_scroll, "Clear Plex Cache", hub_clear_cache_cb, NULL);
 	settingsrow_action(hub_scroll, "Sign Out", hub_logout_cb, NULL);
 

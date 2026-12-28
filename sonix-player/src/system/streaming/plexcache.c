@@ -13,7 +13,7 @@
 #include "src/system/net/http.h"
 #include "src/system/streaming/streamturn.h"
 
-#define PLEX_FETCH_TIMEOUT_SECS 20
+#define PLEX_FETCH_TIMEOUT_SECS 12
 #define PLEX_FETCH_CHUNK 16384 // 16 KB stack buffer: lower RAM, better cache hit rate
 
 static char cache_dir[512];
