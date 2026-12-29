@@ -46,6 +46,7 @@ typedef struct {
 	char artist[FIELD_MAX];
 	char title[FIELD_MAX];
 	char album[FIELD_MAX];
+	metadata_mbids_t mbids; // sent in additional_info when the file has them
 } play_t;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -207,18 +208,51 @@ static void queue_unescape(const char *from, const char *to, char *out) {
 	out[n] = '\0';
 }
 
-static bool queue_parse(const char *line, play_t *out) {
-	const char *field[5];
-	const char *end[5];
-	const char *p = line;
-	for (int i = 0; i < 5; i++) {
-		field[i] = p;
-		const char *stop = i < 4 ? strchr(p, '\t') : p + strcspn(p, "\r\n");
-		if (!stop)
-			return false;
-		end[i] = stop;
+// The MusicBrainz identifiers on a queued line: five more fields after the
+// album -- recording, release, release group, track, then the artists joined by
+// commas -- each empty when unknown. A line for a file without any has none of
+// them, so it reads the same in a player from before they were kept.
+#define QUEUE_FIELDS 5
+#define QUEUE_MBID_FIELDS 5
+
+static bool mbids_any(const metadata_mbids_t *mb) { return mb->recording[0] || mb->release[0] || mb->release_group[0] || mb->track[0] || mb->artist_count > 0; }
+
+static void queue_mbid_parse(const char *from, const char *to, char *out) {
+	if (!metadata_mbid_parse(from, (size_t)(to - from), out))
+		out[0] = '\0';
+}
+
+static void queue_mbids_parse(const char *const *field, const char *const *end, metadata_mbids_t *mb) {
+	queue_mbid_parse(field[0], end[0], mb->recording);
+	queue_mbid_parse(field[1], end[1], mb->release);
+	queue_mbid_parse(field[2], end[2], mb->release_group);
+	queue_mbid_parse(field[3], end[3], mb->track);
+	for (const char *p = field[4]; p < end[4] && mb->artist_count < METADATA_MBID_ARTISTS_MAX;) {
+		const char *comma = memchr(p, ',', (size_t)(end[4] - p));
+		const char *stop = comma ? comma : end[4];
+		if (metadata_mbid_parse(p, (size_t)(stop - p), mb->artists[mb->artist_count]))
+			mb->artist_count++;
 		p = stop + 1;
 	}
+}
+
+static bool queue_parse(const char *line, play_t *out) {
+	const char *field[QUEUE_FIELDS + QUEUE_MBID_FIELDS];
+	const char *end[QUEUE_FIELDS + QUEUE_MBID_FIELDS];
+	const char *p = line;
+	const char *line_end = line + strcspn(line, "\r\n");
+	int fields = 0;
+	while (fields < QUEUE_FIELDS + QUEUE_MBID_FIELDS) {
+		field[fields] = p;
+		const char *tab = memchr(p, '\t', (size_t)(line_end - p));
+		end[fields] = tab ? tab : line_end;
+		fields++;
+		if (!tab)
+			break;
+		p = tab + 1;
+	}
+	if (fields < QUEUE_FIELDS)
+		return false;
 
 	memset(out, 0, sizeof(*out));
 	char *num_end = NULL;
@@ -231,6 +265,8 @@ static bool queue_parse(const char *line, play_t *out) {
 	queue_unescape(field[2], end[2], out->artist);
 	queue_unescape(field[3], end[3], out->title);
 	queue_unescape(field[4], end[4], out->album);
+	if (fields == QUEUE_FIELDS + QUEUE_MBID_FIELDS)
+		queue_mbids_parse(field + QUEUE_FIELDS, end + QUEUE_FIELDS, &out->mbids);
 	return out->artist[0] && out->title[0];
 }
 
@@ -289,6 +325,13 @@ static bool queue_append(const play_t *plays, int count, const char *name) {
 		queue_escape(f, plays[i].title);
 		fputc('\t', f);
 		queue_escape(f, plays[i].album);
+		const metadata_mbids_t *mb = &plays[i].mbids;
+		if (mbids_any(mb)) {
+			// Nothing to escape: a UUID is hex and dashes.
+			fprintf(f, "\t%s\t%s\t%s\t%s\t", mb->recording, mb->release, mb->release_group, mb->track);
+			for (int a = 0; a < mb->artist_count; a++)
+				fprintf(f, "%s%s", a ? "," : "", mb->artists[a]);
+		}
 		fputc('\n', f);
 	}
 	bool ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
@@ -692,6 +735,37 @@ static void flush_pending(const char *name) {
 	pthread_mutex_unlock(&lock);
 }
 
+// The MusicBrainz identifiers, inside additional_info, each only when the file
+// carried it. With recording_mbid ListenBrainz links the listen to the exact
+// recording instead of matching the text, which goes wrong easily: a record
+// filed under its label, a title in another script, a remaster. Every value is
+// a UUID metadata_mbid_parse() has already checked, so none needs escaping.
+static void mbid_json(text_t *t, const char *name, const char *mbid) {
+	if (!mbid[0])
+		return;
+	text_str(t, ",\"");
+	text_str(t, name);
+	text_str(t, "\":\"");
+	text_str(t, mbid);
+	text_str(t, "\"");
+}
+
+static void build_mbids_json(text_t *t, const metadata_mbids_t *mb) {
+	mbid_json(t, "recording_mbid", mb->recording);
+	mbid_json(t, "release_mbid", mb->release);
+	mbid_json(t, "release_group_mbid", mb->release_group);
+	mbid_json(t, "track_mbid", mb->track);
+	if (mb->artist_count > 0) {
+		text_str(t, ",\"artist_mbids\":[");
+		for (int i = 0; i < mb->artist_count; i++) {
+			text_str(t, i ? ",\"" : "\"");
+			text_str(t, mb->artists[i]);
+			text_str(t, "\"");
+		}
+		text_str(t, "]");
+	}
+}
+
 // One listen. `listened_at` is left out for "playing_now", which must not
 // carry it.
 static void build_listen_json(text_t *t, const play_t *track, bool listened_at) {
@@ -723,6 +797,7 @@ static void build_listen_json(text_t *t, const play_t *track, bool listened_at) 
 		text_str(t, ",\"duration\":");
 		text_str(t, num);
 	}
+	build_mbids_json(t, &track->mbids);
 	text_str(t, "}}}");
 }
 
@@ -1085,6 +1160,7 @@ static void take_tags(const playcount_play_t *now) {
 	copy_field(play.track.artist, now->artist);
 	copy_field(play.track.title, now->title);
 	copy_field(play.track.album, now->album);
+	play.track.mbids = *now->mbids;
 }
 
 void listenbrainz_note_play(const playcount_play_t *now) {

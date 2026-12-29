@@ -105,6 +105,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 - **Radio** - thousands of stations by country, language or genre, plus search, favourites and recently played. MP3, AAC and FLAC stations.
   > **My stations** - write your own list in a `radio.txt` file in the root of the card, one station per line: `name, address`.
 - **ListenBrainz** - scrobbles what you listen to to ListenBrainz with a user token. Without Wi-Fi the plays are kept and sent the next time the player connects.
+  > Files with MusicBrainz IDs in their tags, as MusicBrainz Picard writes them, also send those IDs, so each listen is linked to the exact recording and release, with the right cover art.
 - **Last.fm** - scrobbles what you listen to Last.fm with a user session. Sign in from Music settings → Last.fm by scanning the QR code with your phone, signing in on that site, then pressing Done on the player. Without Wi-Fi the plays wait and are sent on the next connection.
 
 ## Podcasts

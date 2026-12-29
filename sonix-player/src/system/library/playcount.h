@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 
+#include "src/system/library/metadata.h"
+
 // ---------------------------------------------------------------------------
 // Following what is played: the one place that decides when a play starts and
 // when it has been listened to long enough to count.
@@ -32,6 +34,9 @@ typedef struct {
 	const char *artist;
 	const char *title;
 	const char *album;
+	// The file's MusicBrainz identifiers, empty fields when it has none or
+	// while the tags are not in yet. Never NULL.
+	const metadata_mbids_t *mbids;
 } playcount_play_t;
 
 // Starts the once-a-second timer. GUI thread, after lv_init() and the audio.
