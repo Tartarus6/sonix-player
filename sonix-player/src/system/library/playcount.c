@@ -52,7 +52,11 @@ static struct {
 	char artist[FIELD_MAX];
 	char title[FIELD_MAX];
 	char album[FIELD_MAX];
+	metadata_mbids_t mbids;
 } play;
+
+// What a play that is not on offer hands out: nothing at all.
+static const metadata_mbids_t no_mbids;
 
 static double boot_seconds(void) {
 	struct timespec ts;
@@ -95,6 +99,7 @@ static void start_play(const char *file, double position, bool skip, double t) {
 	play.real_start = now >= CLOCK_VALID_AFTER ? now : 0;
 	play.duration = 0;
 	play.artist[0] = play.title[0] = play.album[0] = '\0';
+	memset(&play.mbids, 0, sizeof(play.mbids));
 }
 
 // The tags can come in after the file has started; they are taken once, when
@@ -111,6 +116,7 @@ static void take_tags(void) {
 	copy_field(play.artist, m->artist[0] ? m->artist : m->album_artist);
 	copy_field(play.title, m->title);
 	copy_field(play.album, m->album);
+	play.mbids = m->mbids;
 }
 
 static void tick_cb(lv_timer_t *timer) {
@@ -172,6 +178,7 @@ static void tick_cb(lv_timer_t *timer) {
 		.artist = live ? play.artist : "",
 		.title = live ? play.title : "",
 		.album = live ? play.album : "",
+		.mbids = live ? &play.mbids : &no_mbids,
 	};
 	if (lastfm) {
 		lastfm_note_play(&now);
