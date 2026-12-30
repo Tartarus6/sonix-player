@@ -564,14 +564,16 @@ static double opening_position(void) {
 	return seek_request && seek_target_secs > 0 ? seek_target_secs : 0.0;
 }
 
-// The position after a block has gone out, unless a seek has been asked for
-// meanwhile: audio_seek() already reports its target, and the block that was
-// being written when it arrived belongs to the old position. Caller holds
-// audio_mutex.
-static void report_position(double seconds) {
-	if (!seek_request) {
-		progress_current_secs = seconds;
+// A seek or track change sets the new position immediately. The old write,
+// seek or pause can finish afterwards. Caller holds audio_mutex.
+static void report_position(double seconds, bool pause_rewind) {
+	if (seek_request || play_request) {
+		return;
 	}
+	if (pause_rewind) {
+		progress_floor_secs = progress_current_secs; // the bar stays put
+	}
+	progress_current_secs = seconds;
 }
 
 // Playback speed, for audiobooks. It lives here rather than being handed in
@@ -2788,7 +2790,7 @@ static void play_wav_file(const char *filepath) {
 
 			bytes_played = target_byte_pos;
 			pthread_mutex_lock(&audio_mutex);
-			progress_current_secs = (double)bytes_played / bytes_per_sec;
+			report_position((double)bytes_played / bytes_per_sec, false);
 			pthread_mutex_unlock(&audio_mutex);
 			continue;
 		}
@@ -2813,8 +2815,7 @@ static void play_wav_file(const char *filepath) {
 					fseeko(f, (off_t)(info.data_offset + bytes_played), SEEK_SET);
 					read_pos = bytes_played;
 					pthread_mutex_lock(&audio_mutex);
-					progress_floor_secs = progress_current_secs; // the bar stays put
-					progress_current_secs = (double)bytes_played / bytes_per_sec;
+					report_position((double)bytes_played / bytes_per_sec, true);
 					pthread_mutex_unlock(&audio_mutex);
 				}
 			}
@@ -3082,7 +3083,7 @@ static void play_wav_file(const char *filepath) {
 		health_tick(&health, info.sample_rate, info.sample_rate, info.bits_per_sample);
 		host_pace(written, info.sample_rate);
 		pthread_mutex_lock(&audio_mutex);
-		report_position((double)bytes_played / bytes_per_sec);
+		report_position((double)bytes_played / bytes_per_sec, false);
 		pthread_mutex_unlock(&audio_mutex);
 	}
 
@@ -3416,7 +3417,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 				// The bar sits on the requested point: that is where this is going.
 				pthread_mutex_lock(&audio_mutex);
-				progress_current_secs = (double)target_frame / sample_rate;
+				report_position((double)target_frame / sample_rate, false);
 				pthread_mutex_unlock(&audio_mutex);
 
 				while (true) {
@@ -3480,7 +3481,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 			bytes_played = (int64_t)(target_frame * frame_bytes);
 			pthread_mutex_lock(&audio_mutex);
-			progress_current_secs = (double)bytes_played / bytes_per_sec;
+			report_position((double)bytes_played / bytes_per_sec, false);
 			pthread_mutex_unlock(&audio_mutex);
 			continue;
 		}
@@ -3507,8 +3508,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						}
 						bytes_played = (int64_t)(resume_frame * frame_bytes);
 						pthread_mutex_lock(&audio_mutex);
-						progress_floor_secs = progress_current_secs; // the bar stays put
-						progress_current_secs = (double)bytes_played / bytes_per_sec;
+						report_position((double)bytes_played / bytes_per_sec, true);
 						pthread_mutex_unlock(&audio_mutex);
 					}
 				}
@@ -3863,7 +3863,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		health_tick(&health, sample_rate, out_rate, source_bits);
 		host_pace(written, out_rate);
 		pthread_mutex_lock(&audio_mutex);
-		report_position((double)bytes_played / bytes_per_sec);
+		report_position((double)bytes_played / bytes_per_sec, false);
 		pthread_mutex_unlock(&audio_mutex);
 	}
 
