@@ -872,16 +872,11 @@ static double view_seconds(int value) { return view_start + view_length * value 
 // chapter (see view_start).
 static void set_progress_label(double current_secs, double total_secs) {
 	view_update(current_secs, total_secs);
-	double shown = 0;
 	if (view_length > 0) {
 		lv_slider_set_value(progress_slider, view_value(current_secs), LV_ANIM_OFF);
-		shown = current_secs - view_start;
-		if (shown < 0) {
-			shown = 0;
-		}
 	}
 
-	formatDoubleSeconds(shown, progress_label_text, sizeof(progress_label_text));
+	formatDoubleSeconds(current_secs - view_start, progress_label_text, sizeof(progress_label_text));
 	lv_label_set_text(elapsed_label, progress_label_text);
 
 	formatDoubleSeconds(view_length, progress_label_text, sizeof(progress_label_text));
