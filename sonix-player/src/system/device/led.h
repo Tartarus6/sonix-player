@@ -100,6 +100,30 @@ void led_set_dac(bool active, bool streaming, int sample_rate);
 // normal behaviour, including the standby option below.
 void led_set_enabled(bool enabled);
 
+// LED brightness, high or low. High is the stock table; low is the same
+// patterns with the currents scaled to about 35%, registered by
+// leds_sgm31324_add.sh as patterns 17-32. Breathing, blinking and colours all
+// stay; only the current changes. There is no lower level: the chip's floor is
+// 0.125 mA per lit channel, and the weak stock colours (both aquas, the Wi-Fi
+// transfer) already sit at or next to it here, so anything dimmer was barely
+// darker and shifted their hue. The DSD white is a separate LED with no current
+// control: at low it is mixed from the RGB LED instead. Firmware whose driver
+// lacks the extra bank stays at stock brightness. On the R1 the level is the
+// blue LED's PWM value (50 or 15 of 100); its charging red is a kernel trigger
+// and is not dimmed.
+enum { LED_BRIGHTNESS_HIGH, LED_BRIGHTNESS_LOW, LED_BRIGHTNESS_COUNT };
+void led_set_brightness(int level);
+// A saved level as one of the above. Anything past the last is low: an
+// earlier build had a third, dimmer level (2), which is closest to low.
+int led_brightness_clamp(int level);
+
+// For the charge screen, which drives the LED itself before the player runs:
+// writes `pattern` (a bank-0 number) at `level` to the R3 Pro II's pattern
+// node, falling back to bank 0 like the rest, and gives the R1 blue LED's
+// value for "lit" at that level.
+void led_write_pattern_at(int pattern, int level);
+const char *led_blue_value(int level);
+
 // The darken-in-standby option: with it on, the LED goes dark after
 // twenty seconds in standby (screen off) with nothing playing. A charge in
 // progress is never darkened by it -- the red keeps breathing -- and any
