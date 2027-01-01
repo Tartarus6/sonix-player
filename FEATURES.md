@@ -25,7 +25,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 - **Main page** - All tracks, Albums, Artists, Album artists, Genres, Years, Favourites, Most played, Playlists and Browse. You can rearrange the tiles and hide the ones you don't use.
 - **Browse** - go through the folders of the card as they are.
 - **Search** across tracks, albums and artists.
-- **Sorting** - by name (A-Z or Z-A), by date added (newest or oldest first) or by year.
+- **Sorting** - by name (A-Z or Z-A), by date added (newest or oldest first), by year, or albums by album artist then release year (reverse flips only album artist; no year last).
 - **A-Z bar** on the side when you scroll a long list.
 - **Sorting works with every alphabet**, ignores upper and lower case and accents, and skips words like "The" at the start (you can turn that off).
 - **Albums with the same name stay apart** when they belong to different artists or folders.
