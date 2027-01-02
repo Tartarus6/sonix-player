@@ -125,6 +125,11 @@ int wifi_get_networks(wifi_network_t *out, int max);
 // network wpa_supplicant already knows is re-selected rather than added again.
 void wifi_connect(const char *ssid, const char *psk);
 
+// The same for a hidden network (one that does not broadcast its name).
+// `hidden` makes wpa_supplicant set scan_ssid=1 so it probes for the SSID;
+// `ssid` must be a valid 802.11 name of at most 32 bytes.
+void wifi_connect_hidden(const char *ssid, const char *psk, bool hidden);
+
 // Leaves the current network without forgetting it.
 void wifi_disconnect(void);
 
