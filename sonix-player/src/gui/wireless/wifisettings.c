@@ -36,6 +36,7 @@ static lv_obj_t *section_label;
 static lv_obj_t *list;
 static lv_obj_t *scan_btn;
 static lv_obj_t *scan_icon;
+static lv_obj_t *hidden_row;
 static lv_timer_t *poll_timer;
 
 static uint32_t drawn_serial = 0xFFFFFFFFu;
@@ -60,9 +61,14 @@ static bool scanned_since_on;
 // The passphrase page, built once and pointed at whichever network asked.
 static lv_obj_t *password_screen;
 static lv_obj_t *password_title;
+static lv_obj_t *password_hint;
 static lv_obj_t *password_field;
+static lv_obj_t *hidden_ssid_hint;
+static lv_obj_t *hidden_ssid_field;
 static keyboard_t *password_keyboard;
 static char pending_ssid[WIFI_SSID_MAX];
+static bool pending_hidden;
+static bool hidden_ssid_step;
 
 // How long the last typed character stays readable before becoming a bullet.
 // Zero: the character never appears, not even for a moment. Showing the last
@@ -229,22 +235,70 @@ static void forget_action(void *user) {
 	wifi_forget(menu_ssid);
 }
 
+static void ask_for_password(const char *ssid, bool hidden);
+
+static void hidden_row_clicked_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+
+	hidden_ssid_step = true;
+	pending_hidden = true;
+	pending_ssid[0] = '\0';
+	lv_label_set_text(password_title, tr("wifi_add_hidden_network"));
+	lv_textarea_set_text(hidden_ssid_field, "");
+	lv_obj_set_hidden(password_field, true);
+	lv_obj_set_hidden(password_eye_btn, true);
+	lv_obj_set_hidden(password_hint, true);
+	lv_obj_set_hidden(hidden_ssid_field, false);
+	lv_obj_set_hidden(hidden_ssid_hint, false);
+	keyboard_set_field(password_keyboard, hidden_ssid_field);
+	keyboard_reset(password_keyboard);
+	keyboard_set_visible(password_keyboard, true);
+	switch_screen(password_screen);
+}
+
 static void password_accept_cb(lv_event_t *e) {
 	(void)e;
+	if (hidden_ssid_step) {
+		const char *ssid = lv_textarea_get_text(hidden_ssid_field);
+		size_t len = ssid ? strlen(ssid) : 0;
+		if (len < 1 || len > 32) {
+			toast_error("wifi_invalid_ssid");
+			return;
+		}
+		ask_for_password(ssid, true);
+		return;
+	}
+
 	const char *psk = lv_textarea_get_text(password_field);
-	wifi_connect(pending_ssid, psk);
+	if (pending_hidden) {
+		wifi_connect_hidden(pending_ssid, (psk && psk[0]) ? psk : NULL, true);
+	} else {
+		wifi_connect(pending_ssid, psk);
+	}
 	lv_textarea_set_text(password_field, "");
 	switch_screen(wifisettings_screen);
 }
 
-static void ask_for_password(const char *ssid) {
+static void ask_for_password(const char *ssid, bool hidden) {
+	hidden_ssid_step = false;
+	pending_hidden = hidden;
 	snprintf(pending_ssid, sizeof(pending_ssid), "%s", ssid);
 	lv_label_set_text(password_title, ssid);
+	lv_label_set_text(password_hint, tr(hidden ? "wifi_hidden_network_password" : "wifi_network_password"));
+	lv_obj_set_hidden(hidden_ssid_field, true);
+	lv_obj_set_hidden(hidden_ssid_hint, true);
+	lv_obj_set_hidden(password_field, false);
+	lv_obj_set_hidden(password_eye_btn, false);
+	lv_obj_set_hidden(password_hint, false);
 	lv_textarea_set_text(password_field, "");
 	// Every network starts hidden, even if the eye was tapped on the previous
 	// one: the "in clear" state belongs to that one entry, not forever.
 	lv_textarea_set_password_mode(password_field, true);
 	password_eye_refresh();
+	keyboard_set_field(password_keyboard, password_field);
 	keyboard_reset(password_keyboard);
 	keyboard_set_visible(password_keyboard, true);
 	switch_screen(password_screen);
@@ -301,10 +355,11 @@ static void row_clicked_cb(lv_event_t *e) {
 		return;
 	}
 	if (saved || !secured) {
+		pending_hidden = false;
 		wifi_connect(ssid, NULL);
 		return;
 	}
-	ask_for_password(ssid);
+	ask_for_password(ssid, false);
 }
 
 // A long press opens the menu on any row that has one to open -- the way to
@@ -470,10 +525,12 @@ static void rebuild_list(void) {
 		lv_obj_set_hidden(current_list, true);
 		lv_obj_set_hidden(section_label, true);
 		lv_obj_set_hidden(list, true);
+		lv_obj_set_hidden(hidden_row, true);
 		return;
 	}
 	lv_obj_set_hidden(section_label, false);
 	lv_obj_set_hidden(list, false);
+	lv_obj_set_hidden(hidden_row, false);
 
 	wifi_network_t networks[WIFI_MAX_NETWORKS];
 	int count = wifi_get_networks(networks, WIFI_MAX_NETWORKS);
@@ -659,7 +716,7 @@ static void poll_cb(lv_timer_t *timer) {
 		if (wifi_last_failure() == WIFI_FAIL_WRONG_KEY) {
 			toast_error("wifi_incorrect_password");
 			if (ssid[0]) {
-				ask_for_password(ssid);
+				ask_for_password(ssid, pending_hidden && strcmp(ssid, pending_ssid) == 0);
 			}
 		} else {
 			toast_error("wifi_connection_failed");
@@ -732,11 +789,33 @@ static void build_password_page(gui_config_t *cfg) {
 	int top = settingsrow_content_top(cfg);
 	int keyboard_h = 316; // the same keyboard the search page uses
 
-	lv_obj_t *hint = lv_label_create(password_screen);
-	lv_label_set_text(hint, tr("wifi_network_password"));
-	lv_obj_add_style(hint, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(hint, &font_ui_22, 0);
-	lv_obj_align(hint, LV_ALIGN_TOP_LEFT, cfg->padding, top);
+	password_hint = lv_label_create(password_screen);
+	lv_label_set_text(password_hint, tr("wifi_network_password"));
+	lv_obj_add_style(password_hint, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(password_hint, &font_ui_22, 0);
+	lv_obj_align(password_hint, LV_ALIGN_TOP_LEFT, cfg->padding, top);
+
+	hidden_ssid_hint = lv_label_create(password_screen);
+	lv_label_set_text(hidden_ssid_hint, tr("wifi_network_name"));
+	lv_obj_add_style(hidden_ssid_hint, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(hidden_ssid_hint, &font_ui_22, 0);
+	lv_obj_align(hidden_ssid_hint, LV_ALIGN_TOP_LEFT, cfg->padding, top);
+	lv_obj_set_hidden(hidden_ssid_hint, true);
+
+	hidden_ssid_field = lv_textarea_create(password_screen);
+	lv_textarea_set_one_line(hidden_ssid_field, true);
+	lv_textarea_set_placeholder_text(hidden_ssid_field, tr("wifi_network_name"));
+	lv_obj_set_size(hidden_ssid_field, cfg->screen_width - 2 * cfg->padding, 62);
+	lv_obj_set_scrollbar_mode(hidden_ssid_field, LV_SCROLLBAR_MODE_OFF);
+	lv_obj_align(hidden_ssid_field, LV_ALIGN_TOP_LEFT, cfg->padding, top + 36);
+	lv_obj_add_style(hidden_ssid_field, &theme_style_card, 0);
+	lv_obj_set_style_radius(hidden_ssid_field, 12, 0);
+	lv_obj_set_style_border_width(hidden_ssid_field, 0, 0);
+	lv_obj_set_style_shadow_width(hidden_ssid_field, 0, 0);
+	lv_obj_set_style_pad_all(hidden_ssid_field, 14, 0);
+	lv_obj_set_style_text_font(hidden_ssid_field, &font_ui_24, 0);
+	keyboard_style_caret(hidden_ssid_field);
+	lv_obj_set_hidden(hidden_ssid_field, true);
 
 	password_field = lv_textarea_create(password_screen);
 	lv_textarea_set_one_line(password_field, true);
@@ -833,6 +912,41 @@ static lv_obj_t *make_rows(lv_obj_t *parent) {
 	return box;
 }
 
+// The hidden-network row lives outside `list`, so rebuilding the scan results
+// (including the spinner shown while searching) never takes it away.
+static lv_obj_t *make_hidden_row(lv_obj_t *parent) {
+	lv_obj_t *row = lv_btn_create(parent);
+	lv_obj_set_width(row, lv_pct(100));
+	lv_obj_set_height(row, WIFI_ROW_H);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(row, 12, 0);
+	lv_obj_set_style_border_width(row, 0, 0);
+	lv_obj_set_style_shadow_width(row, 0, 0);
+	lv_obj_set_style_pad_hor(row, 18, 0);
+	lv_obj_set_style_pad_ver(row, 0, 0);
+	lv_obj_set_style_pad_column(row, 14, 0);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_add_event_cb(row, hidden_row_clicked_cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_t *icon = lv_image_create(row);
+	lv_image_set_src(icon, &icon_plus);
+	lv_obj_add_style(icon, &theme_style_icon, 0);
+	lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+
+	lv_obj_t *name = lv_label_create(row);
+	lv_label_set_text(name, tr("wifi_add_hidden_network"));
+	lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+	lv_obj_set_flex_grow(name, 1);
+	lv_obj_set_height(name, lv_font_get_line_height(&font_ui_24));
+	lv_obj_add_style(name, &theme_style_text, 0);
+	lv_obj_set_style_text_font(name, &font_ui_24, 0);
+	return row;
+}
+
 void wifisettings_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(wifisettings_screen, cfg, "wi_fi");
 
@@ -856,6 +970,7 @@ void wifisettings_init(gui_config_t *cfg) {
 	current_list = make_rows(container);
 
 	section_label = make_heading(container, "wifi_available_networks");
+	hidden_row = make_hidden_row(container);
 	list = make_rows(container);
 
 	scan_btn = corner_button(wifisettings_screen, cfg, &icon_wifi_search, &scan_icon);

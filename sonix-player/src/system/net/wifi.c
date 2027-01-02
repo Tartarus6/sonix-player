@@ -107,7 +107,7 @@ typedef enum {
 	JOB_NONE = 0,
 	JOB_POWER,	   // arg_int: 1 on, 0 off
 	JOB_SCAN,
-	JOB_CONNECT,   // arg_a: ssid, arg_b: psk ("" = open)
+	JOB_CONNECT,   // arg_a: ssid, arg_b: psk ("" = open), arg_int: 1 = hidden
 	JOB_DISCONNECT,
 	JOB_FORGET,	   // arg_a: ssid
 } job_type_t;
@@ -764,6 +764,9 @@ static bool psk_is_raw_key(const char *psk) {
 // catching it here turns thirty seconds of waiting for an association that was
 // never configured into an immediate, and correct, "wrong password".
 static bool psk_is_usable(const char *psk) {
+	if (!psk) {
+		return true; // an open network has no passphrase
+	}
 	size_t len = strlen(psk);
 	return (len >= 8 && len <= 63) || psk_is_raw_key(psk);
 }
@@ -835,10 +838,14 @@ typedef enum {
 	DIRECT_UNAVAILABLE, // wpa_cli did not run
 } direct_result_t;
 
-static direct_result_t connect_direct(const char *ssid, const char *psk) {
+static direct_result_t connect_direct(const char *ssid, const char *psk, bool hidden,
+									  bool *created_new, int *created_id) {
 	char out[256];
 	char id_text[16];
 	char quoted_value[2 * WIFI_SSID_MAX + 3];
+
+	*created_new = false;
+	*created_id = -1;
 
 	int id = saved_network_id(ssid);
 	if (id < 0) {
@@ -855,6 +862,8 @@ static direct_result_t connect_direct(const char *ssid, const char *psk) {
 		if (id < 0) {
 			return DIRECT_REFUSED;
 		}
+		*created_new = true;
+		*created_id = id;
 		snprintf(id_text, sizeof(id_text), "%d", id);
 
 		quoted(ssid, quoted_value, sizeof(quoted_value));
@@ -886,15 +895,43 @@ static direct_result_t connect_direct(const char *ssid, const char *psk) {
 		}
 	}
 
+	// Hidden networks do not answer a broadcast probe: wpa_supplicant has to
+	// be told to send probe requests carrying the name. Applies equally to a
+	// new entry and to a saved one being re-configured.
+	if (hidden) {
+		wpa4("set_network", id_text, "scan_ssid", "1", out, sizeof(out));
+		if (!wpa_ok(out)) {
+			printf("wifi: scan_ssid=1 was refused (%s)\n", out[0] ? out : "no reply");
+			return DIRECT_REFUSED;
+		}
+	}
+
 	wpa2("enable_network", id_text, out, sizeof(out));
 	wpa2("select_network", id_text, out, sizeof(out));
 	if (!wpa_ok(out)) {
 		printf("wifi: select_network %s failed (%s)\n", id_text, out[0] ? out : "no reply");
 		return DIRECT_REFUSED;
 	}
-	wpa1("save_config", out, sizeof(out));
+	// A new hidden entry is only worth persisting once it has actually joined;
+	// do_connect() removes it on failure. Existing hidden networks are saved
+	// here so scan_ssid=1 sticks even if this join does not complete.
+	if (!(hidden && *created_new)) {
+		wpa1("save_config", out, sizeof(out));
+	}
 	printf("wifi: joining \"%s\" through wpa_cli, network %s\n", ssid, id_text);
 	return DIRECT_OK;
+}
+
+// Drops a network entry created for a hidden join that never associated, so a
+// mistyped name or passphrase does not leave an unjoinable saved network behind.
+static void remove_created_network(int id) {
+	char id_text[16];
+	char out[128];
+	if (id < 0) {
+		return;
+	}
+	snprintf(id_text, sizeof(id_text), "%d", id);
+	wpa2("remove_network", id_text, out, sizeof(out));
 }
 
 // Waits for wpa_supplicant to settle. Returns true once the link is up,
@@ -980,9 +1017,11 @@ static bool text_is_shell_safe(const char *text) {
 	return text[0] && strpbrk(text, ":;&|<>()$`\\\"'*?[]#~!\n\t") == NULL;
 }
 
-static void do_connect(const char *ssid, const char *psk) {
+static void do_connect(const char *ssid, const char *psk, bool hidden) {
 	bool sent = false;
 	bool has_psk = psk && psk[0];
+	bool created_new = false;
+	int created_id = -1;
 
 	set_fail(WIFI_FAIL_NONE);
 	pthread_mutex_lock(&lock);
@@ -1014,10 +1053,12 @@ static void do_connect(const char *ssid, const char *psk) {
 	// answers OK to a command it has already mangled. The direct route speaks
 	// to wpa_cli through execv, with no shell anywhere and the quoting done
 	// here, so a name with a #, a space or an accent survives it.
-	direct_result_t direct = connect_direct(ssid, psk);
+	direct_result_t direct = connect_direct(ssid, psk, hidden, &created_new, &created_id);
 	sent = direct == DIRECT_OK;
 
-	if (direct == DIRECT_UNAVAILABLE && have_sysserver()) {
+	if (direct == DIRECT_UNAVAILABLE && hidden) {
+		printf("wifi: a hidden network needs wpa_cli for scan_ssid=1; sys_server cannot set it\n");
+	} else if (direct == DIRECT_UNAVAILABLE && have_sysserver()) {
 		// No wpa_cli on this firmware. The daemon is what is left, and it gets
 		// only the names it can carry intact.
 		if (!text_is_shell_safe(ssid) || (has_psk && !text_is_shell_safe(psk))) {
@@ -1048,6 +1089,9 @@ static void do_connect(const char *ssid, const char *psk) {
 	}
 
 	if (!sent) {
+		if (hidden && created_new) {
+			remove_created_network(created_id);
+		}
 		// Nothing reached wpa_supplicant, so there is nothing to wait for.
 		// Which of the steps it was, the log above says.
 		if (wifi_last_failure() == WIFI_FAIL_NONE) {
@@ -1060,6 +1104,10 @@ static void do_connect(const char *ssid, const char *psk) {
 	bool handshake = false;
 	bool associated = wait_for_association(&handshake);
 	if (associated) {
+		if (hidden && created_new) {
+			char out[128];
+			wpa1("save_config", out, sizeof(out));
+		}
 		request_dhcp();
 	} else {
 		// The access point turned the handshake down. Two things say so, and
@@ -1070,6 +1118,9 @@ static void do_connect(const char *ssid, const char *psk) {
 		// where the supplicant is still retrying when the wait runs out and has
 		// not given up on the network yet.
 		set_fail(has_psk && (handshake || network_rejected(ssid)) ? WIFI_FAIL_WRONG_KEY : WIFI_FAIL_OTHER);
+		if (hidden && created_new) {
+			remove_created_network(created_id);
+		}
 		printf("wifi: \"%s\" did not join (%s)\n", ssid,
 			   wifi_last_failure() == WIFI_FAIL_WRONG_KEY ? "wrong passphrase" : "no answer");
 	}
@@ -1329,7 +1380,7 @@ static void *wifi_worker(void *arg) {
 				break;
 
 			case JOB_CONNECT:
-				do_connect(job.arg_a, job.arg_b);
+				do_connect(job.arg_a, job.arg_b, job.arg_int != 0);
 				poll_status();
 				break;
 
@@ -1528,17 +1579,24 @@ int wifi_get_networks(wifi_network_t *out, int max) {
 	return count;
 }
 
-void wifi_connect(const char *ssid, const char *psk) {
-	if (!ssid || !ssid[0]) {
+void wifi_connect_hidden(const char *ssid, const char *psk, bool hidden) {
+	// A typed hidden SSID is at most 32 octets. Broadcast names from a scan are
+	// not: parse_scan_line() leaves wpa_supplicant's \xNN escaping in place for
+	// non-ASCII bytes, so each octet can take four characters on the wire.
+	if (!ssid || !ssid[0] || (hidden && strlen(ssid) > 32)) {
 		return;
 	}
 	set_opkind(WIFI_OPKIND_CONNECT);
 	set_op(WIFI_OP_BUSY, ssid);
 
-	job_t job = {.type = JOB_CONNECT};
+	job_t job = {.type = JOB_CONNECT, .arg_int = hidden ? 1 : 0};
 	snprintf(job.arg_a, sizeof(job.arg_a), "%s", ssid);
 	snprintf(job.arg_b, sizeof(job.arg_b), "%s", psk ? psk : "");
 	post_job(&job);
+}
+
+void wifi_connect(const char *ssid, const char *psk) {
+	wifi_connect_hidden(ssid, psk, false);
 }
 
 void wifi_disconnect(void) {
